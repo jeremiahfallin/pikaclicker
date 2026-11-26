@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { keyframes } from "@emotion/react";
 import { Box } from "@chakra-ui/react";
 import { onHit } from "@/game/battleEvents";
@@ -25,9 +25,16 @@ const fadeInPlace = keyframes`
   100% { opacity: 0; transform: translate(-50%, -16px); }
 `;
 
-const prefersLessMotion = () =>
-  typeof window !== "undefined" &&
-  window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+// Cache the reduced-motion media query once instead of querying matchMedia on
+// every single click/hit.
+let reducedMotion = false;
+if (typeof window !== "undefined" && window.matchMedia) {
+  const mql = window.matchMedia("(prefers-reduced-motion: reduce)");
+  reducedMotion = mql.matches;
+  mql.addEventListener?.("change", (e) => {
+    reducedMotion = e.matches;
+  });
+}
 
 // A quick side-to-side shake with a bright flash, or just the flash for
 // players who want less motion.
@@ -44,17 +51,70 @@ const flash = [
   { filter: "brightness(1)" },
 ];
 
+const hitContainerStyles = {
+  "& .hit-num": {
+    position: "absolute",
+    top: "45%",
+    zIndex: 2,
+    pointerEvents: "none",
+    whiteSpace: "nowrap",
+    fontFamily: "heading",
+    fontWeight: 600,
+    lineHeight: 1,
+    textShadow: "0 2px 0 rgba(0,0,0,0.45), 0 0 4px rgba(0,0,0,0.6)",
+    animation: `${floatUp} ${NUMBER_MS}ms ease-out forwards`,
+    willChange: "transform, opacity",
+  },
+  "@media (prefers-reduced-motion: reduce)": {
+    "& .hit-num": {
+      animation: `${fadeInPlace} ${NUMBER_MS}ms ease-out forwards`,
+    },
+  },
+};
+
+const FONT_SIZES = {
+  critical: "1.875rem",
+  turn: "1.5rem",
+  click: "1.125rem",
+};
+
 let nextId = 0;
 
 /**
- * Reacts to hits on one side of the battle: shakes that side's sprite and
- * keeps the list of damage numbers to float over it.
+ * Shakes the sprite ref whenever `target` is hit without triggering React
+ * state updates or re-rendering the fighter card.
  * @param {"player"|"enemy"} target
- * @returns {{ numbers: Array, removeNumber: (id: number) => void, spriteRef: object }}
  */
-export function useHitEffects(target) {
-  const [numbers, setNumbers] = useState([]);
+export function useSpriteShake(target) {
   const spriteRef = useRef(null);
+  const animRef = useRef(null);
+
+  useEffect(
+    () =>
+      onHit((hit) => {
+        if (hit.target !== target) return;
+        const el = spriteRef.current;
+        if (!el?.animate) return;
+        // Cancel any previous shake so rapid clicking doesn't pile up WAAPI animations.
+        animRef.current?.cancel();
+        animRef.current = el.animate(reducedMotion ? flash : shake, {
+          duration: 300,
+          easing: "ease-out",
+        });
+      }),
+    [target]
+  );
+
+  return spriteRef;
+}
+
+/**
+ * Isolated overlay for floating damage numbers so hits never re-render the
+ * parent fighter card or inject dynamic Emotion CSS rules per offset.
+ * @param {{ target: "player"|"enemy" }} props
+ */
+export const HitNumbers = memo(function HitNumbers({ target }) {
+  const [numbers, setNumbers] = useState([]);
 
   useEffect(
     () =>
@@ -67,10 +127,6 @@ export function useHitEffects(target) {
           offset: Math.round((Math.random() - 0.5) * 40),
         };
         setNumbers((list) => [...list.slice(-(MAX_NUMBERS - 1)), number]);
-        spriteRef.current?.animate?.(prefersLessMotion() ? flash : shake, {
-          duration: 300,
-          easing: "ease-out",
-        });
       }),
     [target]
   );
@@ -79,40 +135,39 @@ export function useHitEffects(target) {
     setNumbers((list) => list.filter((n) => n.id !== id));
   }, []);
 
-  return { numbers, removeNumber, spriteRef };
-}
+  if (numbers.length === 0) return null;
 
-/**
- * The damage numbers floating up from one Pokémon. White for hits on the
- * wild Pokémon, red for hits on the player's, gold and bigger for criticals.
- */
-export function DamageNumbers({ numbers, onDone }) {
-  return numbers.map((n) => (
+  return (
     <Box
-      key={n.id}
-      aria-hidden="true"
       position="absolute"
-      top="45%"
-      left={`calc(50% + ${n.offset}px)`}
-      zIndex={2}
+      inset={0}
       pointerEvents="none"
-      whiteSpace="nowrap"
-      fontFamily="heading"
-      fontWeight={600}
-      lineHeight={1}
-      fontSize={n.critical ? "3xl" : n.source === "click" ? "lg" : "2xl"}
-      color={n.critical ? "gold.300" : n.target === "player" ? "#ff6b5e" : "white"}
-      textShadow="0 2px 0 rgba(0,0,0,0.45), 0 0 4px rgba(0,0,0,0.6)"
-      animation={`${floatUp} ${NUMBER_MS}ms ease-out forwards`}
-      sx={{
-        "@media (prefers-reduced-motion: reduce)": {
-          animation: `${fadeInPlace} ${NUMBER_MS}ms ease-out forwards`,
-        },
-      }}
-      onAnimationEnd={() => onDone(n.id)}
+      sx={hitContainerStyles}
     >
-      {formatDamage(n.damage)}
-      {n.critical && "!"}
+      {numbers.map((n) => (
+        <span
+          key={n.id}
+          className="hit-num"
+          aria-hidden="true"
+          style={{
+            left: `calc(50% + ${n.offset}px)`,
+            fontSize: n.critical
+              ? FONT_SIZES.critical
+              : n.source === "click"
+                ? FONT_SIZES.click
+                : FONT_SIZES.turn,
+            color: n.critical
+              ? "#ffd23f"
+              : n.target === "player"
+                ? "#ff6b5e"
+                : "white",
+          }}
+          onAnimationEnd={() => removeNumber(n.id)}
+        >
+          {formatDamage(n.damage)}
+          {n.critical && "!"}
+        </span>
+      ))}
     </Box>
-  ));
-}
+  );
+});

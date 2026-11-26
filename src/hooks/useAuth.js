@@ -1,25 +1,47 @@
-import { useEffect, useState } from "react";
+import { useSyncExternalStore } from "react";
 import superjson from "superjson";
 import { loadFirebase } from "@/config";
 import useGameStore, { loadSave } from "@/hooks/useGameStore";
 
-export default function useAuth() {
-  const [user, setUser] = useState(null);
+// Share one Firebase auth subscription across every component that calls
+// useAuth (Layout and Settings) instead of subscribing twice.
+let currentUser = null;
+const authListeners = new Set();
+let authInitialized = false;
 
-  useEffect(() => {
-    let unsubscribe = () => {};
-    let unmounted = false;
-    loadFirebase()
-      .then(({ auth, onAuthStateChanged }) => {
-        if (unmounted) return;
-        unsubscribe = onAuthStateChanged(auth, (user) => setUser(user));
-      })
-      .catch((error) => console.error("Could not load Firebase", error));
-    return () => {
-      unmounted = true;
-      unsubscribe();
-    };
-  }, []);
+function ensureAuthSubscription() {
+  if (authInitialized) return;
+  authInitialized = true;
+  loadFirebase()
+    .then(({ auth, onAuthStateChanged }) => {
+      onAuthStateChanged(auth, (user) => {
+        currentUser = user;
+        authListeners.forEach((listener) => listener());
+      });
+    })
+    .catch((error) => {
+      authInitialized = false;
+      console.error("Could not load Firebase", error);
+    });
+}
+
+function subscribeAuth(listener) {
+  authListeners.add(listener);
+  ensureAuthSubscription();
+  return () => {
+    authListeners.delete(listener);
+  };
+}
+
+const getAuthUser = () => currentUser;
+const getServerAuthUser = () => null;
+
+export default function useAuth() {
+  const user = useSyncExternalStore(
+    subscribeAuth,
+    getAuthUser,
+    getServerAuthUser
+  );
 
   async function loadData() {
     const { db, doc, getDoc } = await loadFirebase();

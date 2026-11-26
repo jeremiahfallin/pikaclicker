@@ -40,6 +40,8 @@ const specialNames = {
   "walking-wake": "Walking Wake",
 };
 
+const formattedNames = new Map();
+
 /**
  * The name to show for a Pokémon.
  * @param {string} name - The name from the game data, e.g. "deoxys-attack".
@@ -47,15 +49,25 @@ const specialNames = {
  */
 export function formatName(name) {
   if (!name) return "";
-  if (specialNames[name]) return specialNames[name];
+  const cached = formattedNames.get(name);
+  if (cached !== undefined) return cached;
 
-  const [species, ...form] = name.split("-");
-  const base = capitalize(species);
-  if (form.length === 0 || usualForms.has(name)) return base;
-  if (form.length === 1 && regions[form[0]]) {
-    return `${regions[form[0]]} ${base}`;
+  let formatted;
+  if (specialNames[name]) {
+    formatted = specialNames[name];
+  } else {
+    const [species, ...form] = name.split("-");
+    const base = capitalize(species);
+    if (form.length === 0 || usualForms.has(name)) {
+      formatted = base;
+    } else if (form.length === 1 && regions[form[0]]) {
+      formatted = `${regions[form[0]]} ${base}`;
+    } else {
+      formatted = `${base} (${formatSlug(form.join("-"))})`;
+    }
   }
-  return `${base} (${formatSlug(form.join("-"))})`;
+  formattedNames.set(name, formatted);
+  return formatted;
 }
 
 /**

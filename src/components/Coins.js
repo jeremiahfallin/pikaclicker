@@ -1,9 +1,10 @@
+import { memo } from "react";
 import { Box } from "@chakra-ui/react";
 import useGameStore from "@/hooks/useGameStore";
 
 // The player's coins, shown in the header. The save lives in the browser, so
 // this is only drawn there (see Layout).
-export default function Coins() {
+function Coins() {
   const coins = useGameStore((state) => state.player.coins);
 
   return (
@@ -21,3 +22,5 @@ export default function Coins() {
     </Box>
   );
 }
+
+export default memo(Coins);

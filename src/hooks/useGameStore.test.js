@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import superjson from "superjson";
 import areas from "@/areas";
 import useGameStore, {
+  flushPendingSave,
   loadSave,
   updateBadges,
   updatePokedex,
@@ -546,6 +547,68 @@ describe("badges", () => {
     expect(state().player.badges.has("Grass")).toBe(true);
     expect(state().player.unlockedAreas).toEqual(
       new Set(["Home", "Area 2", "Volcano Town"])
+    );
+  });
+});
+
+describe("performance invariants", () => {
+  it("coalesces a wild knockout into a single store notification and save", () => {
+    fixRandom(0); // catch succeeds
+    const fullParty = Array.from({ length: 6 }, (_, i) =>
+      pokemon("bulbasaur", 20 + i, { uuid: `party-${i}` })
+    );
+    const enemy = pokemon("pikachu", 5, { currentHP: 0 });
+    startWildBattle(enemy, { party: fullParty });
+
+    let notifications = 0;
+    const unsubscribe = useGameStore.subscribe(() => notifications++);
+    const setItem = vi.spyOn(localStorage, "setItem");
+
+    state().handleTurn("player");
+    unsubscribe();
+
+    expect(notifications).toBe(1);
+    const saves = setItem.mock.calls.filter(([key]) => key === "pokeclicker");
+    expect(saves).toHaveLength(1);
+    // The saved JSON round-trips cleanly through superjson, including the new bank Pokémon.
+    const saved = superjson.parse(localStorage.getItem("pokeclicker"));
+    expect(saved.state.player.bank).toHaveLength(1);
+    expect(saved.state.player.bank[0].name).toBe("pikachu");
+    expect(saved.state.player.pokedex.caught).toBeInstanceOf(Set);
+    expect(saved.state.player.pokedex.caught.has(enemy.id)).toBe(true);
+  });
+
+  it("keeps the same pokedex reference when catching an already-caught species", () => {
+    fixRandom(0);
+    const wild = pokemon("pikachu", 5, { currentHP: 0 });
+    startWildBattle(wild);
+    updatePokedex(wild.id, true);
+    const pokedexBefore = state().player.pokedex;
+
+    state().attemptCatch(wild);
+
+    expect(state().player.pokedex).toBe(pokedexBefore);
+  });
+
+  it("defers mid-battle HP tick writes and flushes them on demand", () => {
+    fixRandom(0.5);
+    startWildBattle(pokemon("pikachu", 50, { maxHP: 1000, currentHP: 1000 }));
+    const setItem = vi.spyOn(localStorage, "setItem");
+
+    state().handleClick();
+    state().handleClick();
+    state().handleClick();
+
+    expect(
+      setItem.mock.calls.filter(([key]) => key === "pokeclicker")
+    ).toHaveLength(0);
+
+    flushPendingSave();
+    const saves = setItem.mock.calls.filter(([key]) => key === "pokeclicker");
+    expect(saves).toHaveLength(1);
+    const saved = superjson.parse(localStorage.getItem("pokeclicker"));
+    expect(saved.state.battle.pokemon[0].currentHP).toBe(
+      state().battle.pokemon[0].currentHP
     );
   });
 });

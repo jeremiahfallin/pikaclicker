@@ -1,6 +1,10 @@
 import { useEffect } from "react";
 import useGameStore from "@/hooks/useGameStore";
-import { advanceBattle, catchUpBattle } from "@/game/battleClock";
+import {
+  advanceBattle,
+  catchUpBattle,
+  notifyBattleFrame,
+} from "@/game/battleClock";
 import {
   planCatchUp,
   progressSnapshot,
@@ -87,10 +91,16 @@ export default function useBattleClock() {
     let frame;
     const onFrame = () => {
       tick();
+      notifyBattleFrame();
       frame = requestAnimationFrame(onFrame);
     };
     frame = requestAnimationFrame(onFrame);
-    const interval = setInterval(tick, 1000);
+    const interval = setInterval(() => {
+      // Skip redundant interval ticks while the foreground rAF loop is active.
+      if (Date.now() - lastTick >= 500) {
+        tick();
+      }
+    }, 1000);
 
     return () => {
       stopped = true;

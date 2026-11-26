@@ -1,12 +1,13 @@
 import dynamic from "next/dynamic";
 import { Box, Button, Flex, Heading, useDisclosure } from "@chakra-ui/react";
-import SaveLoadModal from "./SaveLoadModal";
 import { loadFirebase } from "@/config";
 import useAuth from "@/hooks/useAuth";
 
 // The coin count comes from the save in the browser, so don't draw it while
 // the page is built ahead of time.
 const Coins = dynamic(() => import("./Coins"), { ssr: false });
+// Only load SaveLoadModal (and its pokes/virtualizer chunk) when opened.
+const SaveLoadModal = dynamic(() => import("./SaveLoadModal"), { ssr: false });
 
 const headerButton = {
   size: "xs",
@@ -36,7 +37,7 @@ export default function Layout({ children }) {
   // scrolls on its own. On phones the page just scrolls.
   return (
     <Flex direction="column" h={{ md: "100vh" }}>
-      <SaveLoadModal isOpen={isOpen} onClose={onClose} />
+      {isOpen && <SaveLoadModal isOpen onClose={onClose} />}
       <Flex
         as="header"
         bg="brand.500"

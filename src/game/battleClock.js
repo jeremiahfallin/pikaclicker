@@ -5,6 +5,22 @@ import useGameStore, { batchUpdates } from "@/hooks/useGameStore";
 // toward its next turn. It isn't part of the save: it changes many times a
 // second and only matters while the game is open.
 const clock = { player: 0, enemy: 0, enemyUuid: null };
+const frameListeners = new Set();
+
+// Subscribes a visual listener (like the initiative slider) to the battle
+// clock's animation frame loop, avoiding a second rAF loop.
+export function onBattleFrame(listener) {
+  frameListeners.add(listener);
+  return () => {
+    frameListeners.delete(listener);
+  };
+}
+
+export function notifyBattleFrame() {
+  if (frameListeners.size === 0) return;
+  const progress = getTurnProgress();
+  frameListeners.forEach((listener) => listener(progress));
+}
 
 // Milliseconds between a Pokémon's turns.
 export const turnInterval = (speed) => 100000 / Math.max(speed || 0, 1);

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { Button, Flex, useDisclosure } from "@chakra-ui/react";
 import SceneFrame from "./SceneFrame";
 import useGameStore from "@/hooks/useGameStore";
@@ -11,7 +11,7 @@ import { meteors } from "@/constants";
 import { getHexDetails } from "@/utils";
 
 // Town component represents a town in the game with options to access a Gym and a Shop.
-export default function Town() {
+function Town() {
   // Retrieves the current location (hex) of the player from the game store.
   const currentHex = useGameStore((state) => state.player.currentHex);
 
@@ -60,7 +60,7 @@ export default function Town() {
   // Render the main town view with options to go to the Gym or the Shop.
   return (
     <>
-      <Shop isOpen={isOpen} onClose={onClose} />
+      {isOpen && <Shop isOpen onClose={onClose} />}
       <SceneFrame background={background}>
         <Flex position={"absolute"} top={2} left={2} direction="column" gap={2}>
           {/* Button to enter the Gym. Sets inGym to true. */}
@@ -115,3 +115,5 @@ export default function Town() {
     </>
   );
 }
+
+export default memo(Town);

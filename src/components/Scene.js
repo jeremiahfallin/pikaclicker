@@ -1,8 +1,9 @@
+import { memo } from "react";
 import useGameStore from "@/hooks/useGameStore";
 import Battle from "./Battle";
 import Town from "./Town";
 
-export default function Scene() {
+function Scene() {
   const isInTown = useGameStore((state) => state.player.isInTown);
 
   if (isInTown) {
@@ -11,3 +12,5 @@ export default function Scene() {
     return <Battle />;
   }
 }
+
+export default memo(Scene);

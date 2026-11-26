@@ -1,3 +1,5 @@
+import { memo } from "react";
+import { useShallow } from "zustand/react/shallow";
 import useAuth from "@/hooks/useAuth";
 import useGameStore from "@/hooks/useGameStore";
 import {
@@ -12,10 +14,15 @@ import {
 } from "@chakra-ui/react";
 import Panel from "./Panel";
 
-// One on/off setting. Clicking the label flips the switch too. A hint, if
-// given, explains it under the label.
-function SettingSwitch({ id, label, hint, setting }) {
-  const settings = useGameStore((state) => state.settings);
+// One on/off setting. Subscribes only to its own boolean flag so toggling one
+// switch doesn't re-render the rest of the settings panel.
+const SettingSwitch = memo(function SettingSwitch({
+  id,
+  label,
+  hint,
+  setting,
+}) {
+  const checked = useGameStore((state) => state.settings[setting]);
   return (
     <FormControl
       display="flex"
@@ -34,20 +41,31 @@ function SettingSwitch({ id, label, hint, setting }) {
       <Switch
         id={id}
         onChange={() =>
-          useGameStore.setState({
-            settings: { ...settings, [setting]: !settings[setting] },
-          })
+          useGameStore.setState((state) => ({
+            settings: {
+              ...state.settings,
+              [setting]: !state.settings[setting],
+            },
+          }))
         }
-        isChecked={settings[setting]}
+        isChecked={checked}
       />
     </FormControl>
   );
-}
+});
 
 // Which wild Pokémon to throw a ball at: any that matches a switch that's on.
-export default function Settings() {
-  const settings = useGameStore((state) => state.settings);
-  const items = useGameStore((state) => state.player.items);
+function Settings() {
+  const selectedBall = useGameStore((state) => state.settings.ball);
+  // Subscribe only to the list of owned ball names, not item quantities, so
+  // throwing a ball every knockout doesn't re-render Settings.
+  const ballNames = useGameStore(
+    useShallow((state) =>
+      state.player.items
+        .filter((item) => item.type === "ball")
+        .map((item) => item.name)
+    )
+  );
   const { user, saveData, loadData } = useAuth();
 
   return (
@@ -58,7 +76,11 @@ export default function Settings() {
           label="Repeat Pokémon"
           setting="repeatPokemon"
         />
-        <SettingSwitch id="setting-new" label="New Pokémon" setting="newPokemon" />
+        <SettingSwitch
+          id="setting-new"
+          label="New Pokémon"
+          setting="newPokemon"
+        />
         <SettingSwitch
           id="setting-shiny"
           label="Shiny Pokémon"
@@ -80,7 +102,12 @@ export default function Settings() {
           alignItems="center"
           justifyContent="space-between"
         >
-          <FormLabel htmlFor="setting-ball" mb={0} fontSize="sm" fontWeight={400}>
+          <FormLabel
+            htmlFor="setting-ball"
+            mb={0}
+            fontSize="sm"
+            fontWeight={400}
+          >
             Ball
           </FormLabel>
           <Select
@@ -90,25 +117,22 @@ export default function Settings() {
             borderRadius="full"
             bg="sky.50"
             borderColor="sky.200"
-            value={settings.ball}
-            onChange={(e) =>
-              useGameStore.setState({
+            value={selectedBall}
+            onChange={(e) => {
+              const ball = e.target.value;
+              useGameStore.setState((state) => ({
                 settings: {
-                  ...settings,
-                  ball: e.target.value,
+                  ...state.settings,
+                  ball,
                 },
-              })
-            }
+              }));
+            }}
           >
-            {items
-              .filter((item) => item.type === "ball")
-              .map((item) => {
-                return (
-                  <option key={item.name} value={item.name}>
-                    {item.name}
-                  </option>
-                );
-              })}
+            {ballNames.map((name) => (
+              <option key={name} value={name}>
+                {name}
+              </option>
+            ))}
           </Select>
         </FormControl>
       </Stack>
@@ -125,3 +149,5 @@ export default function Settings() {
     </Panel>
   );
 }
+
+export default memo(Settings);

@@ -1,3 +1,4 @@
+import { memo } from "react";
 import {
   Button,
   Flex,
@@ -44,14 +45,20 @@ function SummaryList({ summary }) {
 }
 
 // Tells the player what their party did while they were away.
-export default function AwaySummary() {
-  const { status, awayMs, creditedMs, summary } = useAwayStore();
+function AwaySummary() {
+  const status = useAwayStore((state) => state.status);
+  const awayMs = useAwayStore((state) => state.awayMs);
+  const creditedMs = useAwayStore((state) => state.creditedMs);
+  const summary = useAwayStore((state) => state.summary);
+
+  if (status === null) return null;
+
   const isDone = status === "done";
   const capped = creditedMs < awayMs;
 
   return (
     <Modal
-      isOpen={status !== null}
+      isOpen
       onClose={close}
       isCentered
       closeOnOverlayClick={isDone}
@@ -96,3 +103,5 @@ export default function AwaySummary() {
     </Modal>
   );
 }
+
+export default memo(AwaySummary);

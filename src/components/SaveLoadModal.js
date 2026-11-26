@@ -14,11 +14,9 @@ import {
   SimpleGrid,
 } from "@chakra-ui/react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import useStickyState from "@/hooks/useStickyState";
 import useSave from "@/hooks/useSave";
 import pokes from "../pokes";
 import { pokesByName } from "@/utils";
-import SuperJSON from "superjson";
 
 const selectablePokemon = pokes
   .filter((p) => p.evolvesTo === null)

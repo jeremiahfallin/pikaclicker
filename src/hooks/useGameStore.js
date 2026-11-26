@@ -4,7 +4,7 @@ import superjson from "superjson";
 import { reportHit } from "@/game/battleEvents";
 import {
   areaNameAt,
-  laterEvolutions,
+  laterEvolutionIds,
   checkEvolve,
   calcDamage,
   catchChance,
@@ -14,7 +14,7 @@ import {
   getWildPokemon,
   random,
   homeHex,
-  legendaryNames,
+  legendaryNameSet,
   pokesByName,
   pokesById,
   fastGrowth,
@@ -45,6 +45,21 @@ const levelFormulas = {
   "slow-then-very-fast": fluctuatingGrowth,
 };
 
+const catchLegendarySet = new Set([...legendaryNameSet, "cosmog"]);
+
+const BADGE_UNLOCKS = {
+  Grass: ["Area 2", "Volcano Town"],
+  Fire: ["Area 3", "Area 6", "Swamp Town"],
+  Swamp: ["Area 4", "Rock Town"],
+  Rock: ["Area 5", "Electric Town"],
+  Electric: ["Area 10", "Area 11", "Desert Town"],
+  Desert: ["Area 7", "Flying Town"],
+  Flying: ["Area 8", "Area 9", "Ice Town"],
+  Ice: ["Area 12", "Area 13", "Fossil Town"],
+  Fossil: ["Area 14", "Area 15", "Elite 4"],
+  Elite4: ["Champion"],
+};
+
 // Returns a new items list with one more Gimmighoul Coin. Builds new objects
 // rather than editing the existing ones, which belong to the previous state.
 const addGimmighoulCoin = (items) => {
@@ -68,12 +83,90 @@ const addGimmighoulCoin = (items) => {
 // While true, changes aren't saved or passed on to the components showing
 // them. See batchUpdates.
 let batching = false;
+// Tracks whether player.bank has already been cloned in the current batch so
+// repeated catches during away catch-up append in O(1) instead of O(N^2).
+let batchBankCloned = false;
 
 // Tells the battle screen about a hit, except while catching up on time
 // away: thousands of turns play at once then, too many to show.
 const showHit = (hit) => {
   if (!batching) reportHit(hit);
 };
+
+// Fast SuperJSON-compatible serializer for browser saves. superjson.stringify
+// walks every property of every Pokémon in the bank on every write; only four
+// fields in the save are Sets, so serializing directly and caching the bank's
+// JSON slice when the bank reference hasn't changed cuts save time ~15-1000x.
+let cachedBankRef = null;
+let cachedBankJson = "[]";
+
+function serializeSave(value) {
+  const { state, version } = value;
+  const { battle, player, clickMultiplier, events, settings } = state;
+  const { bank, pokedex, unlockedAreas, badges, ...restPlayer } = player;
+
+  if (bank !== cachedBankRef) {
+    cachedBankRef = bank;
+    cachedBankJson = JSON.stringify(bank);
+  }
+
+  const restPlayerJson = JSON.stringify({
+    ...restPlayer,
+    pokedex: {
+      seen: [...pokedex.seen],
+      caught: [...pokedex.caught],
+    },
+    unlockedAreas: [...unlockedAreas],
+    badges: [...badges],
+  });
+  const playerJson =
+    restPlayerJson.slice(0, -1) + ',"bank":' + cachedBankJson + "}";
+
+  return (
+    '{"json":{"state":{"battle":' +
+    JSON.stringify(battle) +
+    ',"player":' +
+    playerJson +
+    ',"clickMultiplier":' +
+    JSON.stringify(clickMultiplier ?? 1) +
+    ',"events":' +
+    JSON.stringify(events) +
+    ',"settings":' +
+    JSON.stringify(settings) +
+    '},"version":' +
+    JSON.stringify(version ?? SAVE_VERSION) +
+    '},"meta":{"values":{"state.player.pokedex.seen":["set"],"state.player.pokedex.caught":["set"],"state.player.unlockedAreas":["set"],"state.player.badges":["set"]}}}'
+  );
+}
+
+// Mid-battle HP ticks happen many times a second; coalesce their localStorage
+// writes to at most once a second (and flush immediately on knockouts, actions,
+// or when the tab hides/closes) so rapid clicking never blocks on storage IPC.
+const DEFERRED_SAVE_MS = 1000;
+let deferNextSave = false;
+let pendingSave = null;
+let saveTimer = null;
+
+function flushPendingSave() {
+  if (saveTimer !== null) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  if (pendingSave !== null) {
+    const { name, value } = pendingSave;
+    pendingSave = null;
+    localStorage.setItem(name, serializeSave(value));
+  }
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("pagehide", flushPendingSave);
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) flushPendingSave();
+    });
+  }
+}
 
 const storage = {
   getItem: (name) => {
@@ -83,9 +176,29 @@ const storage = {
   },
   setItem: (name, value) => {
     if (batching) return;
-    localStorage.setItem(name, superjson.stringify(value));
+    if (deferNextSave) {
+      pendingSave = { name, value };
+      if (saveTimer === null) {
+        saveTimer = setTimeout(flushPendingSave, DEFERRED_SAVE_MS);
+        saveTimer.unref?.();
+      }
+      return;
+    }
+    if (saveTimer !== null) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    pendingSave = null;
+    localStorage.setItem(name, serializeSave(value));
   },
-  removeItem: (name) => localStorage.removeItem(name),
+  removeItem: (name) => {
+    if (saveTimer !== null) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    pendingSave = null;
+    localStorage.removeItem(name);
+  },
 };
 
 // Creates the store so batchUpdates can hold back change notifications.
@@ -209,534 +322,606 @@ const isValidSave = (data) =>
   typeof data.player === "object" &&
   Array.isArray(data.player.party);
 
+// Returns the same pokedex reference if nothing actually changed, avoiding
+// unnecessary Set allocations and Pokédex re-renders.
+const addToPokedex = (pokedex, id, isCaught) => {
+  const hasSeen = pokedex.seen.has(id);
+  const hasCaught = !isCaught || pokedex.caught.has(id);
+  if (hasSeen && hasCaught) return pokedex;
+  const seen = hasSeen ? pokedex.seen : new Set(pokedex.seen).add(id);
+  const caught = hasCaught ? pokedex.caught : new Set(pokedex.caught).add(id);
+  return { seen, caught };
+};
+
+const appendToBank = (bank, newPokemon) => {
+  if (batching) {
+    if (batchBankCloned) {
+      bank.push(newPokemon);
+      return bank;
+    }
+    batchBankCloned = true;
+    return [...bank, newPokemon];
+  }
+  const nextBank = [...bank, newPokemon];
+  if (bank === cachedBankRef) {
+    const itemJson = JSON.stringify(newPokemon);
+    cachedBankRef = nextBank;
+    cachedBankJson =
+      cachedBankJson === "[]"
+        ? "[" + itemJson + "]"
+        : cachedBankJson.slice(0, -1) + "," + itemJson + "]";
+  }
+  return nextBank;
+};
+
+const revertBankForm = (poke) => {
+  let baseForm = null;
+  if (poke.name === "shaymin-sky") baseForm = "shaymin-land";
+  else if (poke.name === "zacian-crowned") baseForm = "zacian";
+  else if (poke.name === "zamazenta-crowned") baseForm = "zamazenta";
+  if (!baseForm) return poke;
+  return createPokemon(
+    baseForm,
+    poke.level,
+    poke.uuid,
+    poke.isShiny,
+    poke.pokemonKnockedOut,
+    poke.bisharpKnockedOut,
+    poke.gender,
+    poke.happiness,
+    poke.affection
+  );
+};
+
+const applyExperienceToParty = (
+  party,
+  pokedex,
+  defeatedPokemon,
+  { addHappiness = false, recordKnockOut = false } = {}
+) => {
+  let nextPokedex = pokedex;
+  const isBisharp = defeatedPokemon.name === "bisharp";
+  const newParty = party.map((poke, idx) => {
+    const newExperience =
+      poke.xp +
+      experienceGain(
+        defeatedPokemon.baseExperience,
+        defeatedPokemon.level,
+        poke.level
+      );
+    const nextLevelExperience = levelFormulas[poke.growthRate](poke.level + 1);
+    const newLevel =
+      newExperience >= nextLevelExperience ? poke.level + 1 : poke.level;
+
+    let updated;
+    if (newLevel > poke.level) {
+      const evolutionName = checkEvolve(poke, newLevel);
+      if (evolutionName) {
+        const evolution = pokesByName[evolutionName];
+        nextPokedex = addToPokedex(nextPokedex, evolution.id, true);
+        const evolved = createPokemon(
+          evolution.name,
+          newLevel,
+          poke.uuid,
+          poke.isShiny,
+          poke.pokemonKnockedOut,
+          poke.bisharpKnockedOut,
+          poke.gender,
+          poke.happiness,
+          poke.affection
+        );
+        updated = {
+          ...poke,
+          ...evolved,
+          level: newLevel,
+          xp: newExperience,
+        };
+      } else {
+        updated = {
+          ...poke,
+          ...createPokemon(
+            poke.name,
+            newLevel,
+            poke.uuid,
+            poke.isShiny,
+            poke.pokemonKnockedOut,
+            poke.bisharpKnockedOut,
+            poke.gender,
+            poke.happiness,
+            poke.affection
+          ),
+          level: newLevel,
+          xp: newExperience,
+        };
+      }
+    } else {
+      updated = {
+        ...poke,
+        xp: newExperience,
+      };
+    }
+
+    if (addHappiness) {
+      updated.happiness = Math.min(255, updated.happiness + 1);
+    }
+    if (recordKnockOut && idx === 0) {
+      updated.pokemonKnockedOut = updated.pokemonKnockedOut + 1 || 1;
+      if (isBisharp) {
+        updated.bisharpKnockedOut = updated.bisharpKnockedOut + 1 || 1;
+      }
+    }
+    return updated;
+  });
+
+  return { party: newParty, pokedex: nextPokedex };
+};
+
+const applyCatchAttempt = (player, settings, pokemon) => {
+  const { pokedex, party, bank, items } = player;
+  const ballName = settings.ball;
+  const ball = items.find((item) => item.name === ballName);
+  if (!ball || ball.quantity <= 0) {
+    return player;
+  }
+
+  const ballChance = ballChances[ball.name];
+  const chance = catchChance(
+    pokemon.captureRate,
+    pokemon.currentHP,
+    pokemon.maxHP,
+    1,
+    ballChance,
+    pokemon.level
+  );
+  const randomNum = random(0, 100);
+  const {
+    newPokemon,
+    repeatPokemon,
+    shinyPokemon,
+    legendaryPokemon,
+    missingEvolutionPokemon,
+  } = settings;
+  const isCaught = pokedex.caught.has(pokemon.id);
+  const isShiny = pokemon.isShiny;
+  const isLegendary = catchLegendarySet.has(pokemon.name);
+  // Could evolve into something the player hasn't caught yet.
+  const hasMissingEvolution =
+    missingEvolutionPokemon &&
+    laterEvolutionIds(pokemon.name).some((id) => !pokedex.caught.has(id));
+
+  if (
+    !(
+      (isShiny && shinyPokemon) ||
+      (isCaught && repeatPokemon) ||
+      (newPokemon && !isCaught) ||
+      (isLegendary && legendaryPokemon) ||
+      hasMissingEvolution
+    )
+  ) {
+    return player;
+  }
+
+  let nextParty = party;
+  let nextBank = bank;
+  let nextPokedex = pokedex;
+  if (randomNum <= chance) {
+    if (party.length < 6) {
+      nextParty = [...party, pokemon];
+    } else {
+      nextBank = appendToBank(bank, {
+        ...pokemon,
+        currentHP: pokemon.maxHP,
+      });
+    }
+    nextPokedex = addToPokedex(pokedex, pokemon.id, true);
+  } else {
+    nextPokedex = addToPokedex(pokedex, pokemon.id, false);
+  }
+
+  const nextItems = items.map((item) =>
+    item.name === ballName ? { ...item, quantity: item.quantity - 1 } : item
+  );
+
+  return {
+    ...player,
+    party: nextParty,
+    bank: nextBank,
+    pokedex: nextPokedex,
+    items: nextItems,
+  };
+};
+
+const applyMoveToHex = (player, battle, newHex) => {
+  const hex = getHexDetails(newHex.q, newHex.r);
+  if (!player.unlockedAreas.has(areaNameAt(hex.q, hex.r))) {
+    return null;
+  }
+
+  const sameHex =
+    player.currentHex.q === hex.q && player.currentHex.r === hex.r;
+
+  if (hex.isTown) {
+    const healedParty = player.party.map((poke) => {
+      if (poke.name === "mimikyu-busted") {
+        const disguised = createPokemon(
+          "mimikyu-disguised",
+          poke.level,
+          poke.uuid,
+          poke.isShiny,
+          poke.pokemonKnockedOut,
+          poke.bisharpKnockedOut,
+          poke.gender,
+          poke.happiness,
+          poke.affection
+        );
+        return {
+          ...poke,
+          ...disguised,
+          currentHP: disguised.maxHP,
+        };
+      }
+      return {
+        ...poke,
+        currentHP: poke.maxHP,
+      };
+    });
+
+    return {
+      battle: {
+        ...battle,
+        pokemon: null,
+        isTrainer: false,
+        turn: 0,
+        isComplete: false,
+      },
+      player: {
+        ...player,
+        isInTown: true,
+        currentHex: sameHex ? player.currentHex : { q: hex.q, r: hex.r },
+        party: healedParty,
+      },
+    };
+  }
+
+  const { caught } = player.pokedex;
+  let newPokemon = getWildPokemon(hex);
+  // if legendary and already caught, reroll
+  while (legendaryNameSet.has(newPokemon.name) && caught.has(newPokemon.id)) {
+    newPokemon = getWildPokemon(hex);
+  }
+
+  const nextPokedex = addToPokedex(player.pokedex, newPokemon.id, false);
+
+  return {
+    // A wild battle, even if the player walked out of a gym battle.
+    battle: {
+      ...battle,
+      pokemon: [newPokemon],
+      isTrainer: false,
+      isComplete: false,
+    },
+    player: {
+      ...player,
+      isInTown: false,
+      currentHex: sameHex ? player.currentHex : newHex,
+      pokedex: nextPokedex,
+    },
+  };
+};
+
+// Computes the entire next { battle, player } state for a defeated enemy in one
+// pass so a knockout triggers a single store update and save instead of 7-10.
+const applyKnockout = (state, enemyPokemon) => {
+  const { battle, settings } = state;
+  let player = state.player;
+
+  const coinReward = Math.floor(
+    10 + 5 * Math.sqrt(enemyPokemon.level) * Math.log(enemyPokemon.level)
+  );
+  const { party: nextParty, pokedex: nextPokedex } = applyExperienceToParty(
+    player.party,
+    player.pokedex,
+    enemyPokemon,
+    { addHappiness: true, recordKnockOut: true }
+  );
+  const nextItems =
+    enemyPokemon.name === "gimmighoul"
+      ? addGimmighoulCoin(player.items)
+      : player.items;
+
+  player = {
+    ...player,
+    coins: player.coins + coinReward,
+    party: nextParty,
+    pokedex: nextPokedex,
+    items: nextItems,
+  };
+
+  if (battle.isTrainer) {
+    const battlePokemon = battle.pokemon;
+    const newTrainerPokemon = battlePokemon.findIndex(
+      (poke) => poke.currentHP > 0
+    );
+    if (newTrainerPokemon === -1) {
+      return {
+        handled: true,
+        battle: {
+          ...battle,
+          pokemon: null,
+          isTrainer: false,
+          turn: 0,
+          isComplete: true,
+        },
+        player,
+      };
+    }
+    return {
+      handled: true,
+      battle: {
+        ...battle,
+        pokemon: [
+          battlePokemon[newTrainerPokemon],
+          ...battlePokemon.slice(0, newTrainerPokemon),
+          ...battlePokemon.slice(newTrainerPokemon + 1),
+        ],
+      },
+      player,
+    };
+  }
+
+  if (player.catchingStatus === "ALL") {
+    player = applyCatchAttempt(player, settings, enemyPokemon);
+    const moved = applyMoveToHex(player, battle, player.currentHex);
+    return {
+      handled: true,
+      battle: moved ? moved.battle : battle,
+      player: moved ? moved.player : player,
+    };
+  }
+
+  return { handled: false, battle, player };
+};
+
 const useGameStore = createBatchableStore(
   persist(
-    (set, get) => ({
-      ...createInitialData(),
-      attemptCatch: (pokemon) => {
-        const player = get().player;
-        const settings = get().settings;
-        const pokedex = get().player.pokedex;
-        const party = get().player.party;
-        const items = get().player.items;
-        const ball = items.find((item) => item.name === get().settings.ball);
-        if (ball.quantity <= 0) {
-          return;
+    (set, get) => {
+      const setDeferred = (updater) => {
+        deferNextSave = true;
+        try {
+          set(updater);
+        } finally {
+          deferNextSave = false;
         }
-        const ballChance = ballChances[ball.name];
-        const captureRate = pokemon.captureRate;
-        const chance = catchChance(
-          captureRate,
-          pokemon.currentHP,
-          pokemon.maxHP,
-          1,
-          ballChance,
-          pokemon.level
-        );
-        const randomNum = random(0, 100);
-        const {
-          newPokemon,
-          repeatPokemon,
-          shinyPokemon,
-          legendaryPokemon,
-          missingEvolutionPokemon,
-        } = settings;
-        const isCaught = pokedex.caught.has(pokemon.id);
-        const isShiny = pokemon.isShiny;
-        const isLegendary = [...legendaryNames, "cosmog"].includes(
-          pokemon.name
-        );
-        // Could evolve into something the player hasn't caught yet.
-        const hasMissingEvolution =
-          missingEvolutionPokemon &&
-          laterEvolutions(pokemon.name).some(
-            (name) => !pokedex.caught.has(pokesByName[name]?.id)
-          );
+      };
 
-        if (
-          (isShiny && shinyPokemon) ||
-          (isCaught && repeatPokemon) ||
-          (newPokemon && !isCaught) ||
-          (isLegendary && legendaryPokemon) ||
-          hasMissingEvolution
-        ) {
-          if (randomNum <= chance) {
-            if (party.length < 6) {
-              const newParty = [...party, pokemon];
-              set((state) => ({
-                ...state,
-                player: {
-                  ...state.player,
-                  party: newParty,
-                },
-              }));
-            } else {
-              const newPokemon = {
-                ...pokemon,
-                currentHP: pokemon.maxHP,
-              };
-              const newBank = [...player.bank, newPokemon];
-              set((state) => ({
-                ...state,
-                player: {
-                  ...state.player,
-                  bank: newBank,
-                },
-              }));
-            }
-            set((state) => ({
-              ...state,
-              player: {
-                ...state.player,
-                pokedex: {
-                  seen: new Set([...state.player.pokedex.seen, pokemon.id]),
-                  caught: new Set([...state.player.pokedex.caught, pokemon.id]),
-                },
-              },
-            }));
-          } else {
-            set((state) => ({
-              ...state,
-              player: {
-                ...state.player,
-                pokedex: {
-                  seen: new Set([...state.player.pokedex.seen, pokemon.id]),
-                  caught: state.player.pokedex.caught,
-                },
-              },
-            }));
-          }
-          const newItems = items.map((item) => {
-            if (item.name === get().settings.ball) {
-              return {
-                ...item,
-                quantity: item.quantity - 1,
-              };
-            }
-            return item;
+      return {
+        ...createInitialData(),
+        attemptCatch: (pokemon) => {
+          set((state) => {
+            const nextPlayer = applyCatchAttempt(
+              state.player,
+              state.settings,
+              pokemon
+            );
+            if (nextPlayer === state.player) return state;
+            return { player: nextPlayer };
           });
+        },
+        updateCurrentHex: (newHex) => {
+          set((state) => {
+            const moved = applyMoveToHex(state.player, state.battle, newHex);
+            if (!moved) return state;
+            return moved;
+          });
+        },
+        updateParty: (newParty) => {
           set((state) => ({
-            ...state,
+            player: {
+              ...state.player,
+              party: newParty,
+            },
+          }));
+        },
+        updateBank: (newBank) => {
+          set((state) => ({
+            player: {
+              ...state.player,
+              bank: newBank,
+            },
+          }));
+        },
+        updateCoins: (newCoins) => {
+          set((state) => ({
+            player: {
+              ...state.player,
+              coins: newCoins,
+            },
+          }));
+        },
+        updateItems: (newItems) => {
+          set((state) => ({
             player: {
               ...state.player,
               items: newItems,
             },
           }));
-        }
-      },
-      updateCurrentHex: (newHex) => {
-        const unlockedAreas = get().player.unlockedAreas;
-        const hex = getHexDetails(newHex.q, newHex.r);
-
-        if (!unlockedAreas.has(areaNameAt(hex.q, hex.r))) {
-          return;
-        }
-
-        if (hex.isTown) {
-          const { party } = get().player;
-          const mimikyuBusted = party.filter(
-            (poke) => poke.name === "mimikyu-busted"
-          );
-          if (mimikyuBusted.length > 0) {
-            const newParty = party.map((poke) => {
-              if (poke.name === "mimikyu-busted") {
-                return {
-                  ...poke,
-                  ...createPokemon(
-                    "mimikyu-disguised",
-                    poke.level,
-                    poke.uuid,
-                    poke.isShiny,
-                    poke.pokemonKnockedOut,
-                    poke.bisharpKnockedOut,
-                    poke.gender,
-                    poke.happiness,
-                    poke.affection
-                  ),
-                };
-              }
-              return poke;
-            });
-            get().updateParty(newParty);
-          }
+        },
+        updatePokedex: (newPokedex) => {
           set((state) => ({
-            ...state,
-            battle: {
-              ...state.battle,
-              pokemon: null,
-              isTrainer: false,
-              turn: 0,
-              isComplete: false,
-            },
             player: {
               ...state.player,
-              isInTown: true,
-              currentHex: { q: hex.q, r: hex.r },
-              party: state.player.party.map((poke) => ({
-                ...poke,
-                currentHP: poke.maxHP,
-              })),
+              pokedex: newPokedex,
             },
           }));
-        } else {
-          const { caught } = get().player.pokedex;
-          let newPokemon = getWildPokemon(hex);
-          // if legendary and already caught, reroll
-          while (
-            legendaryNames.includes(newPokemon.name) &&
-            caught.has(newPokemon.id)
-          ) {
-            newPokemon = getWildPokemon(hex);
-          }
-
-          const { seen } = get().player.pokedex;
-          if (!seen.has(newPokemon.id)) {
-            updatePokedex(newPokemon.id, false);
-          }
-
+        },
+        updateEvent: (event, value) => {
           set((state) => ({
-            ...state,
-            // A wild battle, even if the player walked out of a gym battle.
+            events: {
+              ...state.events,
+              [event]: value,
+            },
+          }));
+        },
+        updateBattle: (payload) => {
+          set((state) => ({
             battle: {
               ...state.battle,
-              pokemon: [newPokemon],
-              isTrainer: false,
-              isComplete: false,
-            },
-            player: {
-              ...state.player,
-              isInTown: false,
-              currentHex: newHex,
+              ...payload,
             },
           }));
-        }
-      },
-      updateParty: (newParty) => {
-        set((state) => ({
-          ...state,
-          player: {
-            ...state.player,
-            party: newParty,
-          },
-        }));
-      },
-      updateBank: (newBank) => {
-        set((state) => ({
-          ...state,
-          player: {
-            ...state.player,
-            bank: newBank,
-          },
-        }));
-      },
-      updateCoins: (newCoins) => {
-        set((state) => ({
-          ...state,
-          player: {
-            ...state.player,
-            coins: newCoins,
-          },
-        }));
-      },
-      updateItems: (newItems) => {
-        set((state) => ({
-          ...state,
-          player: {
-            ...state.player,
-            items: newItems,
-          },
-        }));
-      },
-      updatePokedex: (newPokedex) => {
-        set((state) => ({
-          ...state,
-          player: {
-            ...state.player,
-            pokedex: newPokedex,
-          },
-        }));
-      },
-      updateEvent: (event, value) => {
-        set((state) => ({
-          ...state,
-          events: {
-            ...state.events,
-            [event]: value,
-          },
-        }));
-      },
-      updateBattle: (payload) => {
-        set((state) => ({
-          ...state,
-          battle: {
-            ...state.battle,
-            ...payload,
-          },
-        }));
-      },
-      updatePlayer: (payload) => {
-        set((state) => ({
-          ...state,
-          player: {
-            ...state.player,
-            ...payload,
-          },
-        }));
-      },
-      swapPokemon: (uuid1, place1, uuid2, place2) => {
-        // swaps pokemon, may swap between just party, just bank, or party and bank
-        const isInTown = get().player.isInTown;
-        const party = get().player.party;
-        const bank = get().player.bank;
-        const battleLength = get().battle.pokemon?.length || 0;
-        if (isInTown && battleLength === 0) {
+        },
+        updatePlayer: (payload) => {
+          set((state) => ({
+            player: {
+              ...state.player,
+              ...payload,
+            },
+          }));
+        },
+        swapPokemon: (uuid1, place1, uuid2, place2) => {
+          // swaps pokemon, may swap between just party, just bank, or party and bank
+          const state = get();
+          const { isInTown, party, bank } = state.player;
+          const battleLength = state.battle.pokemon?.length || 0;
+          if (!isInTown || battleLength !== 0) return;
+
           if (place1 === "party" && place2 === "party") {
             const idx1 = party.findIndex((poke) => poke.uuid === uuid1);
             const idx2 = party.findIndex((poke) => poke.uuid === uuid2);
+            if (idx1 === -1 || idx2 === -1) return;
             const newParty = [...party];
-            const temp = newParty[idx1];
-            newParty[idx1] = newParty[idx2];
-            newParty[idx2] = temp;
-            get().updateParty(newParty);
+            newParty[idx1] = party[idx2];
+            newParty[idx2] = party[idx1];
+            set((s) => ({ player: { ...s.player, party: newParty } }));
           } else if (place1 === "bank" && place2 === "bank") {
             const idx1 = bank.findIndex((poke) => poke.uuid === uuid1);
             const idx2 = bank.findIndex((poke) => poke.uuid === uuid2);
+            if (idx1 === -1 || idx2 === -1) return;
             const newBank = [...bank];
-            const temp = newBank[idx1];
-            newBank[idx1] = newBank[idx2];
-            newBank[idx2] = temp;
-            get().updateBank(newBank);
+            newBank[idx1] = bank[idx2];
+            newBank[idx2] = bank[idx1];
+            set((s) => ({ player: { ...s.player, bank: newBank } }));
           } else if (place1 === "party" && place2 === "bank") {
             const idx1 = party.findIndex((poke) => poke.uuid === uuid1);
             const idx2 = bank.findIndex((poke) => poke.uuid === uuid2);
+            if (idx1 === -1 || idx2 === -1) return;
             const newParty = [...party];
             const newBank = [...bank];
-            let temp = newParty[idx1];
-            if (temp.name === "shaymin-sky") {
-              temp = createPokemon(
-                "shaymin-land",
-                temp.level,
-                temp.uuid,
-                temp.isShiny,
-                temp.pokemonKnockedOut,
-                temp.bisharpKnockedOut,
-                temp.gender,
-                temp.happiness,
-                temp.affection
-              );
-            }
-            if (temp.name === "zacian-crowned") {
-              temp = createPokemon(
-                "zacian",
-                temp.level,
-                temp.uuid,
-                temp.isShiny,
-                temp.pokemonKnockedOut,
-                temp.bisharpKnockedOut,
-                temp.gender,
-                temp.happiness,
-                temp.affection
-              );
-            }
-            if (temp.name === "zamazenta-crowned") {
-              temp = createPokemon(
-                "zamazenta",
-                temp.level,
-                temp.uuid,
-                temp.isShiny,
-                temp.pokemonKnockedOut,
-                temp.bisharpKnockedOut,
-                temp.gender,
-                temp.happiness,
-                temp.affection
-              );
-            }
-            newParty[idx1] = newBank[idx2];
-            newBank[idx2] = temp;
-            get().updateParty(newParty);
-            get().updateBank(newBank);
+            newParty[idx1] = bank[idx2];
+            newBank[idx2] = revertBankForm(party[idx1]);
+            set((s) => ({
+              player: { ...s.player, party: newParty, bank: newBank },
+            }));
           } else if (place1 === "bank" && place2 === "party") {
             const idx1 = bank.findIndex((poke) => poke.uuid === uuid1);
             const idx2 = party.findIndex((poke) => poke.uuid === uuid2);
+            if (idx1 === -1 || idx2 === -1) return;
             const newParty = [...party];
             const newBank = [...bank];
-            let temp = newBank[idx1];
-            if (temp.name === "shaymin-sky") {
-              temp = createPokemon(
-                "shaymin-land",
-                temp.level,
-                temp.uuid,
-                temp.isShiny,
-                temp.pokemonKnockedOut,
-                temp.bisharpKnockedOut,
-                temp.gender,
-                temp.happiness,
-                temp.affection
-              );
-            }
-            if (temp.name === "zacian-crowned") {
-              temp = createPokemon(
-                "zacian",
-                temp.level,
-                temp.uuid,
-                temp.isShiny,
-                temp.pokemonKnockedOut,
-                temp.bisharpKnockedOut,
-                temp.gender,
-                temp.happiness,
-                temp.affection
-              );
-            }
-            if (temp.name === "zamazenta-crowned") {
-              temp = createPokemon(
-                "zamazenta",
-                temp.level,
-                temp.uuid,
-                temp.isShiny,
-                temp.pokemonKnockedOut,
-                temp.bisharpKnockedOut,
-                temp.gender,
-                temp.happiness,
-                temp.affection
-              );
-            }
-            newBank[idx1] = newParty[idx2];
-            newParty[idx2] = temp;
-            get().updateParty(newParty);
-            get().updateBank(newBank);
+            newBank[idx1] = party[idx2];
+            newParty[idx2] = revertBankForm(bank[idx1]);
+            set((s) => ({
+              player: { ...s.player, party: newParty, bank: newBank },
+            }));
           }
-        }
-      },
-      releasePokemon: (uuid) => {
-        const player = get().player;
-        const bank = player.bank;
-        const newBank = [...bank];
-        const idx = newBank.findIndex((poke) => poke.uuid === uuid);
-        const releasedPokemon = newBank[idx];
-        newBank.splice(idx, 1);
-        get().updateBank(newBank);
-        get().updateExperience(releasedPokemon);
-      },
-      updateExperience: (pokemon) => {
-        const newParty = get().player.party.map((poke) => {
-          const newExperience =
-            poke.xp +
-            experienceGain(pokemon.baseExperience, pokemon.level, poke.level);
-          const nextLevelExperience = levelFormulas[poke.growthRate](
-            poke.level + 1
-          );
-          let newLevel = poke.level;
-          if (newExperience >= nextLevelExperience) {
-            newLevel = poke.level + 1;
-          }
-
-          if (newLevel > poke.level) {
-            const evolutionName = checkEvolve(poke, newLevel);
-
-            if (!!evolutionName) {
-              const evolution = pokesByName[evolutionName];
-              updatePokedex(evolution.id, true);
-              const newPokemon = createPokemon(
-                evolution.name,
-                newLevel,
-                poke.uuid,
-                poke.isShiny,
-                poke.pokemonKnockedOut,
-                poke.bisharpKnockedOut,
-                poke.gender,
-                poke.happiness,
-                poke.affection
-              );
-              return {
+        },
+        releasePokemon: (uuid) => {
+          set((state) => {
+            const { bank, party, pokedex } = state.player;
+            const idx = bank.findIndex((poke) => poke.uuid === uuid);
+            if (idx === -1) return state;
+            const releasedPokemon = bank[idx];
+            const newBank = [...bank];
+            newBank.splice(idx, 1);
+            const { party: newParty, pokedex: nextPokedex } =
+              applyExperienceToParty(party, pokedex, releasedPokemon);
+            return {
+              player: {
+                ...state.player,
+                bank: newBank,
+                party: newParty,
+                pokedex: nextPokedex,
+              },
+            };
+          });
+        },
+        updateExperience: (pokemon) => {
+          set((state) => {
+            const { party, pokedex } = applyExperienceToParty(
+              state.player.party,
+              state.player.pokedex,
+              pokemon
+            );
+            return {
+              player: {
+                ...state.player,
+                party,
+                pokedex,
+              },
+            };
+          });
+        },
+        updateHappiness: () => {
+          set((state) => ({
+            player: {
+              ...state.player,
+              party: state.player.party.map((poke) => ({
                 ...poke,
-                ...newPokemon,
-                level: newLevel,
-                xp: newExperience,
-              };
+                happiness: Math.min(255, poke.happiness + 1),
+              })),
+            },
+          }));
+        },
+        updateKnockedOut: (pokemon) => {
+          set((state) => {
+            const party = state.player.party;
+            const leadPokemon = party[0];
+            const updatedLead =
+              pokemon === "bisharp"
+                ? {
+                    ...leadPokemon,
+                    pokemonKnockedOut: leadPokemon.pokemonKnockedOut + 1 || 1,
+                    bisharpKnockedOut: leadPokemon.bisharpKnockedOut + 1 || 1,
+                  }
+                : {
+                    ...leadPokemon,
+                    pokemonKnockedOut: leadPokemon.pokemonKnockedOut + 1 || 1,
+                  };
+            return {
+              player: {
+                ...state.player,
+                party: [updatedLead, ...party.slice(1)],
+              },
+            };
+          });
+        },
+        applyItemOnPokemon: (item, uuid, place) => {
+          set((state) => {
+            const list = state.player[place];
+            const idx = list.findIndex((poke) => poke.uuid === uuid);
+            const items = state.player.items;
+            const itemIndex = items.findIndex((i) => i.name === item.name);
+            if (idx === -1 || itemIndex === -1) return state;
+
+            const pokemon = list[idx];
+            if (
+              item.type !== "evolution-item" ||
+              items[itemIndex].quantity < 0
+            ) {
+              return state;
+            }
+            const basePokemon = pokesById[pokemon.id];
+            const evolutionName = checkEvolve(
+              basePokemon,
+              null,
+              null,
+              item.slug
+            );
+            const itemsNeeded = evolutionName === "gholdengo" ? 999 : 1;
+            if (!evolutionName || items[itemIndex].quantity < itemsNeeded) {
+              return state;
             }
 
-            return {
-              ...poke,
-              ...createPokemon(
-                poke.name,
-                newLevel,
-                poke.uuid,
-                poke.isShiny,
-                poke.pokemonKnockedOut,
-                poke.bisharpKnockedOut,
-                poke.gender,
-                poke.happiness,
-                poke.affection
-              ),
-              level: newLevel,
-              xp: newExperience,
-            };
-          } else {
-            return {
-              ...poke,
-              xp: newExperience,
-            };
-          }
-        });
-        get().updateParty(newParty);
-      },
-      updateHappiness: () => {
-        const newParty = get().player.party.map((poke) => {
-          const newHappiness = Math.min(255, poke.happiness + 1);
-          return {
-            ...poke,
-            happiness: newHappiness,
-          };
-        });
-        get().updateParty(newParty);
-      },
-      updateKnockedOut: (pokemon) => {
-        const party = get().player.party;
-        const leadPokemon = party[0];
-        if (pokemon === "bisharp") {
-          const newParty = [
-            {
-              ...leadPokemon,
-              pokemonKnockedOut: leadPokemon.pokemonKnockedOut + 1 || 1,
-              bisharpKnockedOut: leadPokemon.bisharpKnockedOut + 1 || 1,
-            },
-            ...party.slice(1),
-          ];
-          get().updateParty(newParty);
-        } else {
-          const newParty = [
-            {
-              ...leadPokemon,
-              pokemonKnockedOut: leadPokemon.pokemonKnockedOut + 1 || 1,
-            },
-            ...party.slice(1),
-          ];
-          get().updateParty(newParty);
-        }
-      },
-      applyItemOnPokemon: (item, uuid, place) => {
-        const idx = get().player[place].findIndex((poke) => poke.uuid === uuid);
-        const pokemon = get().player[place][idx];
-        const newPlace = [...get().player[place]];
-        const newItems = [...get().player.items];
-        const itemIndex = newItems.findIndex((i) => i.name === item.name);
-        if (idx === -1 || itemIndex === -1) {
-          return;
-        }
-        if (
-          item.type === "evolution-item" &&
-          newItems[itemIndex].quantity >= 0
-        ) {
-          const basePokemon = pokesById[pokemon.id];
-          const evolutionName = checkEvolve(basePokemon, null, null, item.slug);
-          let itemsNeeded = 1;
-          if (evolutionName === "gholdengo") {
-            itemsNeeded = 999;
-          }
-          if (newItems[itemIndex].quantity < itemsNeeded) {
-            return;
-          }
-          if (!!evolutionName) {
             const evolution = pokesByName[evolutionName];
             const newPokemon = createPokemon(
               evolution.name,
@@ -749,10 +934,12 @@ const useGameStore = createBatchableStore(
               pokemon.happiness,
               pokemon.affection
             );
+            const newPlace = [...list];
             newPlace[idx] = {
               ...pokemon,
               ...newPokemon,
             };
+            const newItems = [...items];
             const remaining = newItems[itemIndex].quantity - itemsNeeded;
             if (remaining <= 0) {
               newItems.splice(itemIndex, 1);
@@ -762,345 +949,305 @@ const useGameStore = createBatchableStore(
                 quantity: remaining,
               };
             }
-            if (place === "party") {
-              get().updateParty(newPlace);
-            } else {
-              get().updateBank(newPlace);
-            }
-            get().updateItems(newItems);
-            updatePokedex(evolution.id, true);
-          }
-        }
-      },
-      updateClickMultiplier: (multiplier) => {
-        set((state) => ({
-          ...state,
-          clickMultiplier: multiplier,
-        }));
-      },
-      handleClick: () => {
-        const { battle, player } = get();
-        const { pokemon } = battle;
-        if (!pokemon) {
-          return;
-        }
-
-        const { party } = player;
-        const playerPokemon = party[0];
-        const enemyPokemon = pokemon[0];
-        if (enemyPokemon.currentHP === 0) {
-          get().updateCoins(
-            player.coins +
-              Math.floor(
-                10 +
-                  5 *
-                    Math.sqrt(enemyPokemon.level) *
-                    Math.log(enemyPokemon.level)
-              )
-          );
-          get().updateExperience(enemyPokemon);
-          get().updateHappiness();
-          get().updateKnockedOut(enemyPokemon.name);
-          if (enemyPokemon.name === "gimmighoul") {
-            get().updateItems(addGimmighoulCoin(get().player.items));
-          }
-
-          if (battle.isTrainer) {
-            const battlePokemon = get().battle.pokemon;
-            const newTrainerPokemon = battlePokemon.findIndex((poke) => {
-              return poke.currentHP > 0;
-            });
-            if (newTrainerPokemon === -1) {
-              get().updateBattle({
-                pokemon: null,
-                isTrainer: false,
-                turn: 0,
-                isComplete: true,
-              });
-              return;
-            } else {
-              get().updateBattle({
-                pokemon: [
-                  battlePokemon[newTrainerPokemon],
-                  ...battlePokemon.slice(0, newTrainerPokemon),
-                  ...battlePokemon.slice(newTrainerPokemon + 1),
-                ],
-              });
-            }
-            return;
-          }
-
-          if (!battle.isTrainer && player.catchingStatus === "ALL") {
-            get().attemptCatch(pokemon[0]);
-            get().updateCurrentHex(player.currentHex);
-            return;
-          }
-        }
-        if (!get()?.clickMultiplier) {
-          get().updateClickMultiplier(1);
-        }
-        const dmgDealt =
-          (get().clickMultiplier / 10) *
-          calcDamage(
-            playerPokemon.level,
-            Math.max(playerPokemon.attack, playerPokemon.spAttack),
-            20,
-            playerPokemon.attack > playerPokemon.spAttack
-              ? enemyPokemon.defense
-              : enemyPokemon.spDefense,
-            1,
-            1
-          );
-        const newEnemyHP = Math.max(enemyPokemon.currentHP - dmgDealt, 0);
-        const newEnemyPokemon = {
-          ...enemyPokemon,
-          currentHP: newEnemyHP,
-        };
-        const newPokemon = [newEnemyPokemon, ...pokemon.slice(1)];
-        get().updateBattle({
-          pokemon: newPokemon,
-        });
-        if (enemyPokemon.currentHP > 0) {
-          showHit({
-            target: "enemy",
-            damage: dmgDealt,
-            critical: false,
-            source: "click",
-          });
-        }
-      },
-      handleTurn: (initiative) => {
-        const isPlayerTurn = initiative === "player";
-        const { battle, player } = get();
-        let { pokemon } = battle;
-        const { party } = player;
-
-        if (!pokemon) {
-          return;
-        }
-        pokemon = pokemon[0];
-
-        if (party[0].currentHP === 0) {
-          const newLeadPokemon = party.findIndex((poke) => {
-            return poke.currentHP > 0;
-          });
-          if (newLeadPokemon === -1) {
-            get().updateCurrentHex(homeHex);
-            return;
-          } else {
-            get().updateParty([
-              party[newLeadPokemon],
-              ...party.slice(0, newLeadPokemon),
-              ...party.slice(newLeadPokemon + 1),
-            ]);
-          }
-          return;
-        }
-        if (pokemon.currentHP === 0) {
-          get().updateCoins(
-            player.coins +
-              Math.floor(
-                10 + 5 * Math.sqrt(pokemon.level) * Math.log(pokemon.level)
-              )
-          );
-          get().updateExperience(pokemon);
-          get().updateHappiness();
-          get().updateKnockedOut(pokemon.name);
-          if (pokemon.name === "gimmighoul") {
-            get().updateItems(addGimmighoulCoin(get().player.items));
-          }
-
-          if (battle.isTrainer) {
-            const battlePokemon = get().battle.pokemon;
-            const newTrainerPokemon = battlePokemon.findIndex((poke) => {
-              return poke.currentHP > 0;
-            });
-            if (newTrainerPokemon === -1) {
-              get().updateBattle({
-                pokemon: null,
-                isTrainer: false,
-                turn: 0,
-                isComplete: true,
-              });
-              return;
-            } else {
-              get().updateBattle({
-                pokemon: [
-                  battlePokemon[newTrainerPokemon],
-                  ...battlePokemon.slice(0, newTrainerPokemon),
-                  ...battlePokemon.slice(newTrainerPokemon + 1),
-                ],
-              });
-            }
-            return;
-          }
-
-          if (!battle.isTrainer && player.catchingStatus === "ALL") {
-            get().attemptCatch(pokemon);
-            get().updateCurrentHex(player.currentHex);
-            return;
-          }
-        }
-        let playerPokemon = party[0];
-
-        const enemyPokemon = pokemon;
-        const criticalAttack = random(0, 25) === 0 ? 1.5 : 1;
-        const criticalDefense = random(0, 25) === 0 ? 1.5 : 1;
-        const dmgTaken =
-          calcDamage(
-            enemyPokemon.level,
-            Math.max(enemyPokemon.attack, enemyPokemon.spAttack),
-            20,
-            enemyPokemon.attack > enemyPokemon.spAttack
-              ? playerPokemon.defense
-              : playerPokemon.spDefense,
-            1,
-            1
-          ) / criticalDefense;
-        const dmgDealt =
-          calcDamage(
-            playerPokemon.level,
-            Math.max(playerPokemon.attack, playerPokemon.spAttack),
-            20,
-            playerPokemon.attack > playerPokemon.spAttack
-              ? enemyPokemon.defense
-              : enemyPokemon.spDefense,
-            1,
-            1
-          ) * criticalAttack;
-        if (
-          playerPokemon.name === "aegislash-blade" &&
-          initiative === undefined &&
-          criticalDefense === 1.5
-        ) {
-          const party = get().player.party;
-          const idx = party.findIndex(
-            (poke) => poke.uuid === playerPokemon.uuid
-          );
-          const newParty = [...party];
-          const newPokemon = createPokemon(
-            "aegislash-shield",
-            playerPokemon.level,
-            playerPokemon.uuid,
-            playerPokemon.isShiny,
-            playerPokemon.pokemonKnockedOut,
-            playerPokemon.bisharpKnockedOut,
-            playerPokemon.gender,
-            playerPokemon.happiness,
-            playerPokemon.affection
-          );
-          newParty[idx] = {
-            ...playerPokemon,
-            ...newPokemon,
-            currentHP: playerPokemon.currentHP,
-          };
-          get().updateParty(newParty);
-          updatePokedex(newPokemon.id, true);
-          playerPokemon = newPokemon;
-        } else if (
-          playerPokemon.name === "aegislash-shield" &&
-          initiative === "player" &&
-          criticalAttack === 1.5
-        ) {
-          const party = get().player.party;
-          const idx = party.findIndex(
-            (poke) => poke.uuid === playerPokemon.uuid
-          );
-          const newParty = [...party];
-          const newPokemon = createPokemon(
-            "aegislash-blade",
-            playerPokemon.level,
-            playerPokemon.uuid,
-            playerPokemon.isShiny,
-            playerPokemon.pokemonKnockedOut,
-            playerPokemon.bisharpKnockedOut,
-            playerPokemon.gender,
-            playerPokemon.happiness,
-            playerPokemon.affection
-          );
-          newParty[idx] = {
-            ...playerPokemon,
-            ...newPokemon,
-            currentHP: playerPokemon.currentHP,
-          };
-          get().updateParty(newParty);
-          updatePokedex(newPokemon.id, true);
-          playerPokemon = newPokemon;
-        }
-        if (
-          initiative === undefined &&
-          dmgTaken > 0 &&
-          playerPokemon.name === "mimikyu-disguised"
-        ) {
-          const party = get().player.party;
-          const idx = party.findIndex(
-            (poke) => poke.uuid === playerPokemon.uuid
-          );
-          const newParty = [...party];
-          const newPokemon = createPokemon(
-            "mimikyu-busted",
-            playerPokemon.level,
-            playerPokemon.uuid,
-            playerPokemon.isShiny,
-            playerPokemon.pokemonKnockedOut,
-            playerPokemon.bisharpKnockedOut,
-            playerPokemon.gender,
-            playerPokemon.happiness,
-            playerPokemon.affection
-          );
-          newParty[idx] = {
-            ...playerPokemon,
-            ...newPokemon,
-            currentHP: playerPokemon.currentHP,
-          };
-          get().updateParty(newParty);
-          updatePokedex(newPokemon.id, true);
-          playerPokemon = newPokemon;
-        }
-        const newPlayerHP = Math.max(playerPokemon.currentHP - dmgTaken, 0);
-        if (isPlayerTurn) {
-          get().updateBattle({
-            turn: get().battle.turn + 1,
-            pokemon: [
-              {
-                ...pokemon,
-                currentHP: Math.max(pokemon.currentHP - dmgDealt, 0),
+            const nextPokedex = addToPokedex(
+              state.player.pokedex,
+              evolution.id,
+              true
+            );
+            return {
+              player: {
+                ...state.player,
+                [place]: newPlace,
+                items: newItems,
+                pokedex: nextPokedex,
               },
-              ...get().battle.pokemon.slice(1),
-            ],
+            };
           });
-          showHit({
-            target: "enemy",
-            damage: dmgDealt,
-            critical: criticalAttack > 1,
-            source: "turn",
-          });
-        } else {
-          get().updatePlayer({
-            party: [
-              {
+        },
+        updateClickMultiplier: (multiplier) => {
+          set({ clickMultiplier: multiplier });
+        },
+        handleClick: () => {
+          const state = get();
+          const { battle, player } = state;
+          const { pokemon } = battle;
+          if (!pokemon) {
+            return;
+          }
+
+          const enemyPokemon = pokemon[0];
+          if (enemyPokemon.currentHP === 0) {
+            const ko = applyKnockout(state, enemyPokemon);
+            if (ko.handled) {
+              set({ battle: ko.battle, player: ko.player });
+              return;
+            }
+            // Fall through with updated rewards if catchingStatus !== "ALL"
+            set({ battle: ko.battle, player: ko.player });
+          }
+
+          const currentState = get();
+          const clickMultiplier = currentState.clickMultiplier || 1;
+          const currentEnemy = currentState.battle.pokemon[0];
+          const currentLead = currentState.player.party[0];
+          const dmgDealt =
+            (clickMultiplier / 10) *
+            calcDamage(
+              currentLead.level,
+              Math.max(currentLead.attack, currentLead.spAttack),
+              20,
+              currentLead.attack > currentLead.spAttack
+                ? currentEnemy.defense
+                : currentEnemy.spDefense,
+              1,
+              1
+            );
+          const newEnemyHP = Math.max(currentEnemy.currentHP - dmgDealt, 0);
+          const newEnemyPokemon = {
+            ...currentEnemy,
+            currentHP: newEnemyHP,
+          };
+          const newPokemon = [
+            newEnemyPokemon,
+            ...currentState.battle.pokemon.slice(1),
+          ];
+          const patch = {
+            battle: {
+              ...currentState.battle,
+              pokemon: newPokemon,
+            },
+          };
+          if (!currentState.clickMultiplier) {
+            patch.clickMultiplier = 1;
+          }
+          setDeferred(patch);
+          if (currentEnemy.currentHP > 0) {
+            showHit({
+              target: "enemy",
+              damage: dmgDealt,
+              critical: false,
+              source: "click",
+            });
+          }
+        },
+        handleTurn: (initiative) => {
+          const isPlayerTurn = initiative === "player";
+          const state = get();
+          const { battle, player } = state;
+          const battlePokemon = battle.pokemon;
+          if (!battlePokemon) {
+            return;
+          }
+
+          const { party } = player;
+          const enemyPokemon = battlePokemon[0];
+
+          if (party[0].currentHP === 0) {
+            const newLeadPokemon = party.findIndex(
+              (poke) => poke.currentHP > 0
+            );
+            if (newLeadPokemon === -1) {
+              const moved = applyMoveToHex(player, battle, homeHex);
+              if (moved) set(moved);
+              return;
+            }
+            set({
+              player: {
+                ...player,
+                party: [
+                  party[newLeadPokemon],
+                  ...party.slice(0, newLeadPokemon),
+                  ...party.slice(newLeadPokemon + 1),
+                ],
+              },
+            });
+            return;
+          }
+
+          if (enemyPokemon.currentHP === 0) {
+            const ko = applyKnockout(state, enemyPokemon);
+            if (ko.handled) {
+              set({ battle: ko.battle, player: ko.player });
+              return;
+            }
+            set({ battle: ko.battle, player: ko.player });
+          }
+
+          const currentState = get();
+          const currentBattle = currentState.battle;
+          const currentPlayer = currentState.player;
+          const currentParty = currentPlayer.party;
+          let playerPokemon = currentParty[0];
+          const activeEnemy = currentBattle.pokemon[0];
+
+          if (isPlayerTurn) {
+            const criticalAttack = random(0, 25) === 0 ? 1.5 : 1;
+            const dmgDealt =
+              calcDamage(
+                playerPokemon.level,
+                Math.max(playerPokemon.attack, playerPokemon.spAttack),
+                20,
+                playerPokemon.attack > playerPokemon.spAttack
+                  ? activeEnemy.defense
+                  : activeEnemy.spDefense,
+                1,
+                1
+              ) * criticalAttack;
+
+            let nextPlayer = null;
+            if (
+              playerPokemon.name === "aegislash-shield" &&
+              criticalAttack === 1.5
+            ) {
+              const newPokemon = createPokemon(
+                "aegislash-blade",
+                playerPokemon.level,
+                playerPokemon.uuid,
+                playerPokemon.isShiny,
+                playerPokemon.pokemonKnockedOut,
+                playerPokemon.bisharpKnockedOut,
+                playerPokemon.gender,
+                playerPokemon.happiness,
+                playerPokemon.affection
+              );
+              const updatedLead = {
                 ...playerPokemon,
-                currentHP:
-                  newPlayerHP > 0
-                    ? Math.min(playerPokemon.maxHP, newPlayerHP)
-                    : 0,
-              },
-              ...party.slice(1),
-            ],
-          });
-          showHit({
-            target: "player",
-            damage: dmgTaken,
-            critical: false,
-            source: "turn",
-          });
-        }
-      },
-    }),
+                ...newPokemon,
+                currentHP: playerPokemon.currentHP,
+              };
+              nextPlayer = {
+                ...currentPlayer,
+                party: [updatedLead, ...currentParty.slice(1)],
+                pokedex: addToPokedex(
+                  currentPlayer.pokedex,
+                  newPokemon.id,
+                  true
+                ),
+              };
+            }
+
+            const nextBattle = {
+              ...currentBattle,
+              turn: currentBattle.turn + 1,
+              pokemon: [
+                {
+                  ...activeEnemy,
+                  currentHP: Math.max(activeEnemy.currentHP - dmgDealt, 0),
+                },
+                ...currentBattle.pokemon.slice(1),
+              ],
+            };
+
+            if (nextPlayer) {
+              set({ battle: nextBattle, player: nextPlayer });
+            } else {
+              setDeferred({ battle: nextBattle });
+            }
+
+            showHit({
+              target: "enemy",
+              damage: dmgDealt,
+              critical: criticalAttack > 1,
+              source: "turn",
+            });
+          } else {
+            const criticalDefense = random(0, 25) === 0 ? 1.5 : 1;
+            const dmgTaken =
+              calcDamage(
+                activeEnemy.level,
+                Math.max(activeEnemy.attack, activeEnemy.spAttack),
+                20,
+                activeEnemy.attack > activeEnemy.spAttack
+                  ? playerPokemon.defense
+                  : playerPokemon.spDefense,
+                1,
+                1
+              ) / criticalDefense;
+
+            let nextPokedex = currentPlayer.pokedex;
+            let formChanged = false;
+            if (
+              playerPokemon.name === "aegislash-blade" &&
+              initiative === undefined &&
+              criticalDefense === 1.5
+            ) {
+              const newPokemon = createPokemon(
+                "aegislash-shield",
+                playerPokemon.level,
+                playerPokemon.uuid,
+                playerPokemon.isShiny,
+                playerPokemon.pokemonKnockedOut,
+                playerPokemon.bisharpKnockedOut,
+                playerPokemon.gender,
+                playerPokemon.happiness,
+                playerPokemon.affection
+              );
+              nextPokedex = addToPokedex(nextPokedex, newPokemon.id, true);
+              playerPokemon = newPokemon;
+              formChanged = true;
+            }
+            if (
+              initiative === undefined &&
+              dmgTaken > 0 &&
+              playerPokemon.name === "mimikyu-disguised"
+            ) {
+              const newPokemon = createPokemon(
+                "mimikyu-busted",
+                playerPokemon.level,
+                playerPokemon.uuid,
+                playerPokemon.isShiny,
+                playerPokemon.pokemonKnockedOut,
+                playerPokemon.bisharpKnockedOut,
+                playerPokemon.gender,
+                playerPokemon.happiness,
+                playerPokemon.affection
+              );
+              nextPokedex = addToPokedex(nextPokedex, newPokemon.id, true);
+              playerPokemon = newPokemon;
+              formChanged = true;
+            }
+
+            const newPlayerHP = Math.max(playerPokemon.currentHP - dmgTaken, 0);
+            const updatedLead = {
+              ...playerPokemon,
+              currentHP:
+                newPlayerHP > 0
+                  ? Math.min(playerPokemon.maxHP, newPlayerHP)
+                  : 0,
+            };
+            const nextPlayer = {
+              ...currentPlayer,
+              party: [updatedLead, ...currentParty.slice(1)],
+              pokedex: nextPokedex,
+            };
+
+            if (formChanged) {
+              set({ player: nextPlayer });
+            } else {
+              setDeferred({ player: nextPlayer });
+            }
+
+            showHit({
+              target: "player",
+              damage: dmgTaken,
+              critical: false,
+              source: "turn",
+            });
+          }
+        },
+      };
+    },
     {
       name: "pokeclicker",
       storage,
       version: SAVE_VERSION,
+      partialize: (state) => ({
+        battle: state.battle,
+        player: state.player,
+        clickMultiplier: state.clickMultiplier,
+        events: state.events,
+        settings: state.settings,
+      }),
       // Version 0 saves have the same shape as version 1.
       migrate: (persistedState) => persistedState,
       merge: (persistedState, currentState) => ({
@@ -1116,10 +1263,12 @@ const useGameStore = createBatchableStore(
 // changes, and saving and re-rendering for each one would take seconds.
 function batchUpdates(fn) {
   batching = true;
+  batchBankCloned = false;
   try {
     return fn();
   } finally {
     batching = false;
+    batchBankCloned = false;
     // Any change saves the current state and notifies every component.
     useGameStore.setState({});
   }
@@ -1137,90 +1286,62 @@ function loadSave(data) {
 
 // Function to update the Pokédex
 function updatePokedex(id, isCaught) {
-  useGameStore.setState((state) => ({
-    ...state,
-    player: {
-      ...state.player,
-      pokedex: {
-        ...state.player.pokedex,
-        seen: new Set([...state.player.pokedex.seen, id]),
-        caught: isCaught
-          ? new Set([...state.player.pokedex.caught, id])
-          : state.player.pokedex.caught,
+  useGameStore.setState((state) => {
+    const nextPokedex = addToPokedex(state.player.pokedex, id, isCaught);
+    if (nextPokedex === state.player.pokedex) return state;
+    return {
+      player: {
+        ...state.player,
+        pokedex: nextPokedex,
       },
-    },
-  }));
+    };
+  });
 }
 
 // Function to unlock new game areas
 function unlockArea(area) {
-  useGameStore.setState((state) => ({
-    ...state,
-    player: {
-      ...state.player,
-      unlockedAreas: new Set([...state.player.unlockedAreas, area]),
-    },
-  }));
+  useGameStore.setState((state) => {
+    if (state.player.unlockedAreas.has(area)) return state;
+    return {
+      player: {
+        ...state.player,
+        unlockedAreas: new Set(state.player.unlockedAreas).add(area),
+      },
+    };
+  });
 }
 
 // Function to update player badges
 function updateBadges(badge) {
-  if (badge === "Grass") {
-    unlockArea("Area 2");
-    unlockArea("Volcano Town");
-  }
-  if (badge === "Fire") {
-    unlockArea("Area 3");
-    unlockArea("Area 6");
-    unlockArea("Swamp Town");
-  }
-  if (badge === "Swamp") {
-    unlockArea("Area 4");
-    unlockArea("Rock Town");
-  }
-  if (badge === "Rock") {
-    unlockArea("Area 5");
-    unlockArea("Electric Town");
-  }
-  if (badge === "Electric") {
-    unlockArea("Area 10");
-    unlockArea("Area 11");
-    unlockArea("Desert Town");
-  }
-  if (badge === "Desert") {
-    unlockArea("Area 7");
-    unlockArea("Flying Town");
-  }
-  if (badge === "Flying") {
-    unlockArea("Area 8");
-    unlockArea("Area 9");
-    unlockArea("Ice Town");
-  }
-  if (badge === "Ice") {
-    unlockArea("Area 12");
-    unlockArea("Area 13");
-    unlockArea("Fossil Town");
-  }
-  if (badge === "Fossil") {
-    unlockArea("Area 14");
-    unlockArea("Area 15");
-    unlockArea("Elite 4");
-  }
-  if (badge === "Elite4") {
-    unlockArea("Champion");
-  }
+  useGameStore.setState((state) => {
+    const areasToUnlock = BADGE_UNLOCKS[badge] ?? [];
+    const hasBadge = state.player.badges.has(badge);
+    const hasAllAreas = areasToUnlock.every((a) =>
+      state.player.unlockedAreas.has(a)
+    );
+    if (hasBadge && hasAllAreas) return state;
 
-  useGameStore.setState((state) => ({
-    ...state,
-    player: {
-      ...state.player,
-      badges: new Set([...state.player.badges, badge]),
-    },
-  }));
+    const unlockedAreas = hasAllAreas
+      ? state.player.unlockedAreas
+      : new Set(state.player.unlockedAreas);
+    if (!hasAllAreas) {
+      for (const area of areasToUnlock) {
+        unlockedAreas.add(area);
+      }
+    }
+    const badges = hasBadge
+      ? state.player.badges
+      : new Set(state.player.badges).add(badge);
+
+    return {
+      player: {
+        ...state.player,
+        unlockedAreas,
+        badges,
+      },
+    };
+  });
 }
-
-// Function to handle defeating a pokemon
-function defeatPokemon() {}
 
 export {
   loadSave,
@@ -1228,5 +1349,6 @@ export {
   updatePokedex,
   updateBadges,
   batchUpdates,
+  flushPendingSave,
 };
 export default useGameStore;

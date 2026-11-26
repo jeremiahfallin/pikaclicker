@@ -33,7 +33,6 @@ const starters = [
 const PickPokemon = ({ starter }) => {
   const updateParty = useGameStore((state) => state.updateParty);
   const starterData = pokesByName[starter];
-  const starterDetails = createPokemon(starterData.name, 5);
 
   // On click, unlock area and update the party with the selected starter.
   return (
@@ -51,8 +50,9 @@ const PickPokemon = ({ starter }) => {
       _hover={{ borderColor: "sky.300", transform: "translateY(-2px)" }}
       _focusVisible={{ borderColor: "sky.500", outline: "none" }}
       onClick={() => {
+        const starterDetails = createPokemon(starterData.name, 5);
         unlockArea("Area 1");
-        updateParty([{ ...starterDetails }]);
+        updateParty([starterDetails]);
         updatePokedex(starterData.id, true);
       }}
     >
@@ -78,8 +78,9 @@ export default function Game() {
     place: null,
   });
 
-  // Retrieve the player's party from the game store.
-  const party = useGameStore((state) => state.player.party);
+  // Subscribe only to whether a starter is needed, so Game doesn't re-render
+  // every panel on every party HP/XP update during battle.
+  const hasNoParty = useGameStore((state) => state.player.party.length === 0);
 
   return (
     <>
@@ -116,7 +117,7 @@ export default function Game() {
           sx={scrollbar}
         >
           {/* If the player's party is empty, show starter selection. */}
-          {party.length === 0 && (
+          {hasNoParty && (
             <Panel
               title="Choose your starter"
               order={phoneOrder(0)}

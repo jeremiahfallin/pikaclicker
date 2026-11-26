@@ -1,3 +1,4 @@
+import { memo, useState } from "react";
 import {
   Button,
   Flex,
@@ -18,21 +19,16 @@ import {
 import useGameStore from "@/hooks/useGameStore";
 import { shops } from "@/constants";
 import { getHexDetails } from "@/utils";
-import { useState } from "react";
 
-export default function Shop({ isOpen, onClose }) {
+function Shop({ isOpen, onClose }) {
   const [purchaseAmount, setPurchaseAmount] = useState("1");
   const coins = useGameStore((state) => state.player.coins);
   const playerItems = useGameStore((state) => state.player.items);
-  const updateItems = useGameStore((state) => state.updateItems);
-  const updateCoins = useGameStore((state) => state.updateCoins);
   const clickMultiplier = useGameStore((state) => state.clickMultiplier);
-  const updateClickMultiplier = useGameStore(
-    (state) => state.updateClickMultiplier
-  );
   const currentHex = useGameStore((state) => state.player.currentHex);
   const currentTown = getHexDetails(currentHex.q, currentHex.r);
   const shopItems = shops.find((shop) => shop.town === currentTown.name).items;
+  const clickMultiplierCost = Math.floor(200 * Math.pow(1.5, clickMultiplier));
 
   return (
     <Modal isOpen={isOpen} onClose={onClose}>
@@ -47,20 +43,19 @@ export default function Shop({ isOpen, onClose }) {
                 Click Multiplier
               </Heading>
               <Text>Current: {clickMultiplier}</Text>
-              <Text>
-                Cost: {Math.floor(200 * Math.pow(1.5, clickMultiplier))}
-              </Text>
+              <Text>Cost: {clickMultiplierCost}</Text>
               <Button
                 size="sm"
-                isDisabled={coins < Math.floor(200 * Math.pow(1.5, clickMultiplier))}
+                isDisabled={coins < clickMultiplierCost}
                 onClick={() => {
-                  if (
-                    coins >= Math.floor(200 * Math.pow(1.5, clickMultiplier))
-                  ) {
-                    updateCoins(
-                      coins - Math.floor(200 * Math.pow(1.5, clickMultiplier))
-                    );
-                    updateClickMultiplier(clickMultiplier + 1);
+                  if (coins >= clickMultiplierCost) {
+                    useGameStore.setState((state) => ({
+                      clickMultiplier: state.clickMultiplier + 1,
+                      player: {
+                        ...state.player,
+                        coins: state.player.coins - clickMultiplierCost,
+                      },
+                    }));
                   }
                 }}
               >
@@ -68,7 +63,7 @@ export default function Shop({ isOpen, onClose }) {
               </Button>
             </Box>
             {shopItems.map((item, idx) => {
-              const amount = parseInt(purchaseAmount);
+              const amount = parseInt(purchaseAmount, 10);
               const totalCost = item.price * amount;
 
               return (
@@ -83,25 +78,27 @@ export default function Shop({ isOpen, onClose }) {
                     isDisabled={coins < totalCost}
                     onClick={() => {
                       if (coins >= totalCost) {
-                        updateCoins(coins - totalCost);
                         const itemIndex = playerItems.findIndex(
                           (i) => i.name === item.name
                         );
-                        if (itemIndex !== -1) {
-                          // Replace the item instead of editing it, so the
-                          // previous game state is left untouched.
-                          const newItems = playerItems.map((owned, i) =>
-                            i === itemIndex
-                              ? { ...owned, quantity: owned.quantity + amount }
-                              : owned
-                          );
-                          updateItems(newItems);
-                        } else {
-                          updateItems([
-                            ...playerItems,
-                            { ...item, quantity: amount },
-                          ]);
-                        }
+                        const newItems =
+                          itemIndex !== -1
+                            ? playerItems.map((owned, i) =>
+                                i === itemIndex
+                                  ? {
+                                      ...owned,
+                                      quantity: owned.quantity + amount,
+                                    }
+                                  : owned
+                              )
+                            : [...playerItems, { ...item, quantity: amount }];
+                        useGameStore.setState((state) => ({
+                          player: {
+                            ...state.player,
+                            coins: state.player.coins - totalCost,
+                            items: newItems,
+                          },
+                        }));
                       }
                     }}
                   >
@@ -129,3 +126,5 @@ export default function Shop({ isOpen, onClose }) {
     </Modal>
   );
 }
+
+export default memo(Shop);

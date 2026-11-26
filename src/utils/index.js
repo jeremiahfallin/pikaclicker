@@ -5,6 +5,14 @@ import pokes from "../pokes";
 const pokesById = Object.fromEntries(pokes.map((p) => [p.id, p]));
 const pokesByName = Object.fromEntries(pokes.map((p) => [p.name, p]));
 
+const generateUuid = () =>
+  typeof globalThis.crypto?.randomUUID === "function"
+    ? globalThis.crypto.randomUUID()
+    : short.generate();
+
+const laterEvolutionsCache = new Map();
+const laterEvolutionIdsCache = new Map();
+
 /**
  * Every Pokémon the named one can evolve or change into, at any stage and on
  * every branch: ["ivysaur", "venusaur"] for "bulbasaur". Some forms change
@@ -14,6 +22,8 @@ const pokesByName = Object.fromEntries(pokes.map((p) => [p.name, p]));
  * @returns {string[]}
  */
 const laterEvolutions = (name) => {
+  const cached = laterEvolutionsCache.get(name);
+  if (cached) return cached;
   const found = new Set();
   const visit = (current) => {
     for (const evolution of pokesByName[current]?.evolvesTo ?? []) {
@@ -24,7 +34,25 @@ const laterEvolutions = (name) => {
     }
   };
   visit(name);
-  return [...found];
+  const result = [...found];
+  laterEvolutionsCache.set(name, result);
+  return result;
+};
+
+/**
+ * Species IDs for every Pokémon the named one can evolve or change into.
+ * Cached so catch checks avoid repeated name lookups.
+ * @param {string} name
+ * @returns {number[]}
+ */
+const laterEvolutionIds = (name) => {
+  const cached = laterEvolutionIdsCache.get(name);
+  if (cached) return cached;
+  const ids = laterEvolutions(name)
+    .map((evoName) => pokesByName[evoName]?.id)
+    .filter((id) => id !== undefined);
+  laterEvolutionIdsCache.set(name, ids);
+  return ids;
 };
 
 const homeHex = { q: 13, r: 2, s: 11 };
@@ -74,6 +102,7 @@ const legendaryNames = [
   "yveltal",
   "xerneas",
 ];
+const legendaryNameSet = new Set(legendaryNames);
 
 /**
  * Subtracts one axial coordinate from another.
@@ -131,15 +160,24 @@ const areasAt = (q, r) => areasByHex.get(`${q},${r}`) ?? [];
  */
 const areaNameAt = (q, r) => areasAt(q, r)[0]?.name ?? "";
 
+const hexDetailsByKey = new Map();
+
 const getHexDetails = (q, r) => {
+  const key = `${q},${r}`;
+  const cached = hexDetailsByKey.get(key);
+  if (cached) return cached;
+
+  const matchingAreas = areasByHex.get(key);
   let spawnablePokemon = new Set();
   let isTown = false;
   let name = "";
   let minLevel = 1;
   let maxLevel = 10;
-  for (let area of areas) {
-    if (area.hexes.findIndex((hex) => hex.q === q && hex.r === r) !== -1) {
-      area.pokemon.forEach((p) => spawnablePokemon.add(p));
+  if (matchingAreas) {
+    for (const area of matchingAreas) {
+      for (const p of area.pokemon) {
+        spawnablePokemon.add(p);
+      }
       if (area.isTown) {
         isTown = true;
       }
@@ -148,15 +186,17 @@ const getHexDetails = (q, r) => {
       maxLevel = area.maxLevel;
     }
   }
-  return {
+  const details = {
     q,
     r,
     pokemon: [...spawnablePokemon],
-    isTown: isTown,
+    isTown,
     name,
     minLevel,
     maxLevel,
   };
+  hexDetailsByKey.set(key, details);
+  return details;
 };
 
 /**
@@ -169,12 +209,12 @@ const getWildPokemon = (hex, hasShinyCharm = false) => {
   const potentialPokemon = hex.pokemon;
   const randomPokemonName = determineSpawn(potentialPokemon);
   const randomLevel = random(hex.minLevel, hex.maxLevel);
-  let level = legendaryNames.includes(randomPokemonName) ? 70 : randomLevel;
+  let level = legendaryNameSet.has(randomPokemonName) ? 70 : randomLevel;
   const shinyChance = hasShinyCharm ? 512 : 4096;
   const randomPokemon = createPokemon(
     randomPokemonName,
     level,
-    short.generate(),
+    generateUuid(),
     !random(0, shinyChance)
   );
   return randomPokemon;
@@ -271,7 +311,7 @@ const spriteFor = (pokemon, isShiny) =>
 const createPokemon = (
   name,
   level,
-  uuid = short.generate(),
+  uuid = generateUuid(),
   isShiny = !random(0, 4096),
   pokemonKnockedOut = 0,
   bisharpKnockedOut = 0,
@@ -431,42 +471,54 @@ const experienceGain = (base, levelEnemy, levelTrainer) => {
   return xp;
 };
 
-/**
- * Calculates the total rarity of a list of Pokémon.
- * @param {Array} pokemonList - The list of Pokémon.
- * @returns {Array} The total rarity and a dictionary of the rarity of each Pokémon.
- */
-function getTotalRarity(pokemonList) {
-  const pokemonRarity = {};
-  const totalRarity = pokemonList.reduce((total, pokemon) => {
-    const poke = pokesByName[pokemon];
+const spawnTableCache = new WeakMap();
 
-    pokemonRarity[pokemon] = poke?.rarity || 0;
-    if (!poke) {
-      return total;
+/**
+ * Builds and caches a cumulative rarity table for a list of Pokémon names.
+ * @param {Array<string>} pokemonList
+ */
+function getSpawnTable(pokemonList) {
+  let table = spawnTableCache.get(pokemonList);
+  if (table) return table;
+
+  const names = [];
+  const cumulative = [];
+  let totalRarity = 0;
+  for (let i = 0; i < pokemonList.length; i++) {
+    const name = pokemonList[i];
+    const rarity = pokesByName[name]?.rarity || 0;
+    if (rarity > 0) {
+      totalRarity += rarity;
+      names.push(name);
+      cumulative.push(totalRarity);
     }
-    return total + poke.rarity;
-  }, 0);
-  return [totalRarity, pokemonRarity];
+  }
+  table = { totalRarity, names, cumulative };
+  spawnTableCache.set(pokemonList, table);
+  return table;
 }
 
 /**
  * Determines which Pokémon will spawn in a given area.
  * @param {Array} pokemonList - The list of Pokémon that can spawn in the area.
- * @returns {number} The ID of the Pokémon that will spawn.
+ * @returns {string} The name of the Pokémon that will spawn.
  */
 function determineSpawn(pokemonList) {
-  const [totalRarity, pokemonRarity] = getTotalRarity(pokemonList);
-  let randomNum = Math.floor(Math.random() * totalRarity) + 1;
+  const { totalRarity, names, cumulative } = getSpawnTable(pokemonList);
+  const roll = Math.floor(Math.random() * totalRarity) + 1;
 
-  for (let i = 0; i < pokemonList.length; i++) {
-    const pokemon = pokemonList[i];
-    randomNum -= pokemonRarity[pokemon];
-
-    if (randomNum <= 0) {
-      return pokemon;
+  // Binary search over cumulative rarity weights.
+  let low = 0;
+  let high = cumulative.length - 1;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (roll <= cumulative[mid]) {
+      high = mid;
+    } else {
+      low = mid + 1;
     }
   }
+  return names[low];
 }
 
 const affectionLevels = [0, 1, 50, 100, 150, 255];
@@ -533,6 +585,7 @@ export {
   areaNameAt,
   areasAt,
   laterEvolutions,
+  laterEvolutionIds,
   axialDistance,
   calcDamage,
   calcMaxHP,
@@ -545,6 +598,7 @@ export {
   getHexDetails,
   homeHex,
   legendaryNames,
+  legendaryNameSet,
   fastGrowth,
   slowGrowth,
   erraticGrowth,

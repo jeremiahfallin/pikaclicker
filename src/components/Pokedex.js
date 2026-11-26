@@ -1,8 +1,8 @@
-import { useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Box,
   Flex,
   Image,
-  SimpleGrid,
   Text,
   RadioGroup,
   Radio,
@@ -16,6 +16,7 @@ import {
   PopoverArrow,
   PopoverCloseButton,
 } from "@chakra-ui/react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import useGameStore from "@/hooks/useGameStore";
 import pokes from "../pokes.json";
 import { getHexDetails, pokesById } from "@/utils";
@@ -26,7 +27,8 @@ import Panel from "./Panel";
 // TODO: Add more info to the pokedex (e.g. id#, types, etc.)
 
 // One entry: name over sprite. Pokémon seen but not caught are grayed out.
-function Entry({ poke, isCaught }) {
+const Entry = memo(function Entry({ poke, isCaught }) {
+  const displayName = formatName(poke.name);
   return (
     <Flex
       direction="column"
@@ -38,22 +40,30 @@ function Entry({ poke, isCaught }) {
       cursor={isCaught ? "help" : "default"}
     >
       <Text fontSize="xs" fontWeight={600} noOfLines={1} textAlign="center">
-        {formatName(poke.name)}
+        {displayName}
       </Text>
       <Image
-        alt={formatName(poke.name)}
+        alt={displayName}
         src={poke.sprites.front_default}
-        maxW="100%"
+        boxSize="72px"
+        objectFit="contain"
+        loading="lazy"
+        decoding="async"
         filter={isCaught ? undefined : "grayscale(1)"}
         opacity={isCaught ? 1 : 0.6}
       />
     </Flex>
   );
-}
+});
+
+const evolutionTextCache = new Map();
 
 // "Evolves to Ivysaur at level 16." for each way this Pokémon evolves.
 function evolutionText(poke) {
+  const cached = evolutionTextCache.get(poke.id);
+  if (cached !== undefined) return cached;
   if (poke.evolvesTo === null) {
+    evolutionTextCache.set(poke.id, "Final evolution.");
     return "Final evolution.";
   }
   const lines = [];
@@ -69,31 +79,117 @@ function evolutionText(poke) {
       }
     });
   });
-  return lines.join(" ");
+  const text = lines.join(" ");
+  evolutionTextCache.set(poke.id, text);
+  return text;
 }
 
-export default function Pokedex() {
+const PokedexEntry = memo(function PokedexEntry({ poke, isCaught }) {
+  if (!isCaught) {
+    return <Entry poke={poke} isCaught={false} />;
+  }
+  return (
+    <Popover trigger="hover" isLazy>
+      <PopoverTrigger>
+        <div>
+          <Entry poke={poke} isCaught />
+        </div>
+      </PopoverTrigger>
+      <PopoverContent>
+        <PopoverArrow />
+        <PopoverCloseButton />
+        <PopoverHeader fontFamily="heading">
+          {formatName(poke.name)}
+        </PopoverHeader>
+        <PopoverBody>
+          <Text fontSize="sm">{evolutionText(poke)}</Text>
+        </PopoverBody>
+      </PopoverContent>
+    </Popover>
+  );
+});
+
+const MIN_CARD_WIDTH = 80;
+const GRID_GAP = 4;
+const ROW_HEIGHT = 104;
+
+function Pokedex() {
   const [sortBy, setSortBy] = useState("id");
   const [inArea, setInArea] = useState(false);
   const [filterBy, setFilterBy] = useState("seen");
+  const [columns, setColumns] = useState(3);
+  const scrollRef = useRef(null);
+
   const { caught, seen } = useGameStore((state) => state.player.pokedex);
+  // Only subscribe to currentHex while filtering by "This area" so moving on
+  // the map doesn't re-render the Pokédex otherwise.
+  const currentHex = useGameStore((state) =>
+    inArea ? state.player.currentHex : null
+  );
 
-  // 1. Find hex you're on
-  const { q, r } = useGameStore((state) => state.player.currentHex);
-  // 2. Find out which pokemon are on that hex
-  const pokemonInArea = getHexDetails(q, r);
-  // 3. Filter pokedex by those pokemon (below)
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const updateCols = () => {
+      const w = el.clientWidth;
+      if (w > 0) {
+        const next = Math.max(
+          1,
+          Math.floor((w + GRID_GAP) / (MIN_CARD_WIDTH + GRID_GAP))
+        );
+        setColumns((prev) => (prev === next ? prev : next));
+      }
+    };
+    updateCols();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(updateCols);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
-  const pokedex = [...new Set([...seen, ...caught])].flatMap((poke) => {
-    if (!poke) {
-      return [];
-    }
-    return pokesById[poke] || [];
+  const areaPokemonSet = useMemo(() => {
+    if (!inArea || !currentHex) return null;
+    return new Set(getHexDetails(currentHex.q, currentHex.r).pokemon);
+  }, [inArea, currentHex]);
+
+  const entries = useMemo(() => {
+    const idSet = new Set(seen);
+    caught.forEach((id) => idSet.add(id));
+
+    const list = [];
+    idSet.forEach((id) => {
+      if (!id) return;
+      const poke = pokesById[id];
+      if (!poke) return;
+      if (filterBy === "caught" && !caught.has(id)) return;
+      if (areaPokemonSet && !areaPokemonSet.has(poke.name)) return;
+      list.push(poke);
+    });
+
+    list.sort((a, b) => {
+      switch (sortBy) {
+        case "id":
+          return a.id - b.id;
+        case "name":
+          return a.name.localeCompare(b.name);
+        default:
+          return a.id - b.id;
+      }
+    });
+    return list;
+  }, [seen, caught, sortBy, filterBy, areaPokemonSet]);
+
+  const rowCount = Math.ceil(entries.length / columns);
+  const rowVirtualizer = useVirtualizer({
+    count: rowCount,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => ROW_HEIGHT,
+    overscan: 2,
   });
 
-  const handleAreaCheckbox = (e) => {
+  const handleAreaCheckbox = useCallback((e) => {
     setInArea(e.target.checked);
-  };
+  }, []);
 
   return (
     <Panel
@@ -118,66 +214,55 @@ export default function Pokedex() {
             <Radio value="caught">Caught</Radio>
           </Stack>
         </RadioGroup>
-        <Checkbox onChange={handleAreaCheckbox}>This area</Checkbox>
+        <Checkbox isChecked={inArea} onChange={handleAreaCheckbox}>
+          This area
+        </Checkbox>
       </Flex>
 
-      {/* As many columns as fit, rather than a fixed three. */}
-      <SimpleGrid
-        minChildWidth="80px"
-        spacing={1}
+      {/* Virtualized responsive grid: mounts only visible rows instead of up
+          to 374 Popover trees and eager sprite images. */}
+      <Box
+        ref={scrollRef}
         maxH="300px"
-        overflowY={"auto"}
-        scrollBehavior={"smooth"}
+        overflowY="auto"
+        scrollBehavior="smooth"
         sx={scrollbar}
       >
-        {pokedex
-          .sort((a, b) => {
-            switch (sortBy) {
-              case "id":
-                return a.id - b.id;
-              case "name":
-                return a.name.localeCompare(b.name);
-              default:
-                return a.id - b.id;
-            }
-          })
-          .filter((poke) => {
-            if (filterBy === "caught" && !caught.has(poke.id)) {
-              return false;
-            }
-            if (!inArea) {
-              return true;
-            }
-            if (pokemonInArea.pokemon.includes(poke.name)) {
-              return true;
-            }
-            return false;
-          })
-          .map((poke) => {
-            if (!caught.has(poke.id)) {
-              return <Entry key={poke.id} poke={poke} isCaught={false} />;
-            }
+        <Box
+          position="relative"
+          width="100%"
+          height={`${rowVirtualizer.getTotalSize()}px`}
+        >
+          {rowVirtualizer.getVirtualItems().map((virtualRow) => {
+            const startIdx = virtualRow.index * columns;
+            const rowPokes = entries.slice(startIdx, startIdx + columns);
             return (
-              <Popover key={poke.id} trigger="hover">
-                <PopoverTrigger>
-                  <div>
-                    <Entry poke={poke} isCaught />
-                  </div>
-                </PopoverTrigger>
-                <PopoverContent>
-                  <PopoverArrow />
-                  <PopoverCloseButton />
-                  <PopoverHeader fontFamily="heading">
-                    {formatName(poke.name)}
-                  </PopoverHeader>
-                  <PopoverBody>
-                    <Text fontSize="sm">{evolutionText(poke)}</Text>
-                  </PopoverBody>
-                </PopoverContent>
-              </Popover>
+              <Box
+                key={virtualRow.key}
+                position="absolute"
+                top={0}
+                left={0}
+                width="100%"
+                height={`${ROW_HEIGHT - GRID_GAP}px`}
+                transform={`translateY(${virtualRow.start}px)`}
+                display="grid"
+                gridTemplateColumns={`repeat(${columns}, minmax(0, 1fr))`}
+                gap={`${GRID_GAP}px`}
+              >
+                {rowPokes.map((poke) => (
+                  <PokedexEntry
+                    key={poke.id}
+                    poke={poke}
+                    isCaught={caught.has(poke.id)}
+                  />
+                ))}
+              </Box>
             );
           })}
-      </SimpleGrid>
+        </Box>
+      </Box>
     </Panel>
   );
 }
+
+export default memo(Pokedex);

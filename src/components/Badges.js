@@ -1,8 +1,9 @@
+import { memo } from "react";
 import useGameStore from "@/hooks/useGameStore";
 import { Box, Flex, Text } from "@chakra-ui/react";
 import Panel from "./Panel";
 
-export default function Badges() {
+function Badges() {
   const badges = useGameStore((state) => state.player.badges);
 
   return (
@@ -34,3 +35,5 @@ export default function Badges() {
     </Panel>
   );
 }
+
+export default memo(Badges);
