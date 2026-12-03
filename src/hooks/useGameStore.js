@@ -147,6 +147,15 @@ let deferNextSave = false;
 let pendingSave = null;
 let saveTimer = null;
 
+function writeStorage(name, value) {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.setItem(name, serializeSave(value));
+  } catch {
+    // Storage can be full or blocked; keep the in-memory game running.
+  }
+}
+
 function flushPendingSave() {
   if (saveTimer !== null) {
     clearTimeout(saveTimer);
@@ -155,7 +164,7 @@ function flushPendingSave() {
   if (pendingSave !== null) {
     const { name, value } = pendingSave;
     pendingSave = null;
-    localStorage.setItem(name, serializeSave(value));
+    writeStorage(name, value);
   }
 }
 
@@ -170,9 +179,14 @@ if (typeof window !== "undefined") {
 
 const storage = {
   getItem: (name) => {
-    const str = localStorage.getItem(name);
-    if (!str) return null;
-    return superjson.parse(str);
+    if (typeof localStorage === "undefined") return null;
+    try {
+      const str = localStorage.getItem(name);
+      if (!str) return null;
+      return superjson.parse(str);
+    } catch {
+      return null;
+    }
   },
   setItem: (name, value) => {
     if (batching) return;
@@ -189,7 +203,7 @@ const storage = {
       saveTimer = null;
     }
     pendingSave = null;
-    localStorage.setItem(name, serializeSave(value));
+    writeStorage(name, value);
   },
   removeItem: (name) => {
     if (saveTimer !== null) {
@@ -197,7 +211,12 @@ const storage = {
       saveTimer = null;
     }
     pendingSave = null;
-    localStorage.removeItem(name);
+    if (typeof localStorage === "undefined") return;
+    try {
+      localStorage.removeItem(name);
+    } catch {
+      // Ignore storage removal errors.
+    }
   },
 };
 
@@ -1241,13 +1260,7 @@ const useGameStore = createBatchableStore(
       name: "pokeclicker",
       storage,
       version: SAVE_VERSION,
-      partialize: (state) => ({
-        battle: state.battle,
-        player: state.player,
-        clickMultiplier: state.clickMultiplier,
-        events: state.events,
-        settings: state.settings,
-      }),
+      partialize: (state) => pickSaveData(state),
       // Version 0 saves have the same shape as version 1.
       migrate: (persistedState) => persistedState,
       merge: (persistedState, currentState) => ({
@@ -1272,6 +1285,21 @@ function batchUpdates(fn) {
     // Any change saves the current state and notifies every component.
     useGameStore.setState({});
   }
+}
+
+function pickSaveData(state) {
+  return {
+    battle: state.battle,
+    player: state.player,
+    clickMultiplier: state.clickMultiplier,
+    events: state.events,
+    settings: state.settings,
+  };
+}
+
+// Returns only the persisted game fields (without store action functions).
+function getSaveData() {
+  return pickSaveData(useGameStore.getState());
 }
 
 // Loads a save from the cloud. If the data isn't a save, returns false and
@@ -1344,6 +1372,7 @@ function updateBadges(badge) {
 }
 
 export {
+  getSaveData,
   loadSave,
   unlockArea,
   updatePokedex,

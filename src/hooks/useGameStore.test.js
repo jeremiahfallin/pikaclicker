@@ -3,6 +3,7 @@ import superjson from "superjson";
 import areas from "@/areas";
 import useGameStore, {
   flushPendingSave,
+  getSaveData,
   loadSave,
   updateBadges,
   updatePokedex,
@@ -140,6 +141,31 @@ describe("browser save", () => {
     expect(state().player.pokedex.caught).toEqual(new Set([1]));
     expect(state().settings.ball).toBe("Pokeball");
     expect(state().player.unlockedAreas).toEqual(new Set(["Home"]));
+  });
+
+  it("ignores corrupted localStorage data on rehydrate instead of throwing", async () => {
+    localStorage.setItem("pokeclicker", "{not valid json");
+    await expect(useGameStore.persist.rehydrate()).resolves.toBeUndefined();
+  });
+
+  it("keeps playing when localStorage.setItem throws", () => {
+    vi.spyOn(localStorage, "setItem").mockImplementation(() => {
+      throw new Error("QuotaExceededError");
+    });
+
+    expect(() => state().updateCoins(888)).not.toThrow();
+    expect(state().player.coins).toBe(888);
+  });
+
+  it("getSaveData returns only persisted game state without actions", () => {
+    const snapshot = getSaveData();
+    expect(Object.keys(snapshot).sort()).toEqual([
+      "battle",
+      "clickMultiplier",
+      "events",
+      "player",
+      "settings",
+    ]);
   });
 });
 

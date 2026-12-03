@@ -1,4 +1,4 @@
-import { memo } from "react";
+import { memo, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import useAuth from "@/hooks/useAuth";
 import useGameStore from "@/hooks/useGameStore";
@@ -11,6 +11,7 @@ import {
   Stack,
   Switch,
   Text,
+  useToast,
 } from "@chakra-ui/react";
 import Panel from "./Panel";
 
@@ -67,6 +68,34 @@ function Settings() {
     )
   );
   const { user, saveData, loadData } = useAuth();
+  const [busy, setBusy] = useState(null);
+  const toast = useToast();
+
+  const handleSave = async () => {
+    setBusy("save");
+    const result = await saveData();
+    setBusy(null);
+    toast({
+      title: result.ok ? "Cloud save complete!" : "Save failed",
+      description: result.ok ? undefined : result.message,
+      status: result.ok ? "success" : "error",
+      duration: 3000,
+      isClosable: true,
+    });
+  };
+
+  const handleLoad = async () => {
+    setBusy("load");
+    const result = await loadData();
+    setBusy(null);
+    toast({
+      title: result.ok ? "Cloud save loaded!" : "Load failed",
+      description: result.ok ? undefined : result.message,
+      status: result.ok ? "success" : "error",
+      duration: 3000,
+      isClosable: true,
+    });
+  };
 
   return (
     <Panel title="Settings">
@@ -138,10 +167,20 @@ function Settings() {
       </Stack>
       {user && (
         <Flex direction="row" justify="space-between" pt={3}>
-          <Button size="xs" onClick={saveData}>
+          <Button
+            size="xs"
+            onClick={handleSave}
+            isLoading={busy === "save"}
+            isDisabled={busy !== null}
+          >
             Save
           </Button>
-          <Button size="xs" onClick={loadData}>
+          <Button
+            size="xs"
+            onClick={handleLoad}
+            isLoading={busy === "load"}
+            isDisabled={busy !== null}
+          >
             Load
           </Button>
         </Flex>

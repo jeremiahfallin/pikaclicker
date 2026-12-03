@@ -1,46 +1,202 @@
 rules_version = '2';
 
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following data structures:
+//
+// Collection: saves
+// Document ID: {code} — 3 lowercase alphabetic Pokémon names joined by hyphens
+//   (e.g., "venusaur-charizard-blastoise"), max 100 characters, matching
+//   ^[a-z]+-[a-z]+-[a-z]+$. All 156 selectable Pokémon in src/pokes.json match
+//   ^[a-z]+$ (3-11 chars each).
+// Fields:
+//   - data: string (required, 1..1,000,000 chars) - SuperJSON-serialized game
+//     state (no PII; large Pokémon banks can reach several hundred KB, near
+//     Firestore's 1 MiB document limit).
+//   - owner: string (optional, immutable, legacy only) - Firebase Auth UID set
+//     on legacy saves created under commit 8d9e9dd. New saves do NOT include
+//     `owner`, and `owner` cannot be added to unowned codes or modified/removed
+//     on legacy owned codes.
+//
+// Collection: {uid} (any top-level collection other than "saves")
+// Document ID: {docId} — must equal {uid} (single personal save doc per user:
+//   /{uid}/{uid}, used by src/hooks/useAuth.js and src/hooks/useGym.js).
+// Fields:
+//   - data: string (required, 1..1,000,000 chars) - SuperJSON-serialized game
+//     state (no PII).
+//
+// Security Model & Trade-offs:
+//   - Default deny at the root; all subcollections and collection `list`
+//     queries are explicitly denied (the app only performs single-document
+//     `getDoc` and `setDoc(..., { merge: true })` operations).
+//   - /saves/{code}: By explicit product choice, signed-out and signed-in
+//     players may `get`, `create`, and `update` unowned 3-Pokémon save codes so
+//     saves can be shared/moved without signing in. Abuse is mitigated by
+//     denying `list` (no code enumeration), enforcing the 3-word code format,
+//     strictly validating schema and payload size, blocking deletes, blocking
+//     owner-hijacking on unowned codes, and keeping legacy owned codes locked
+//     to their original owner. Note that Rules alone cannot rate-limit
+//     unauthenticated writes; enable Firebase App Check to mitigate automated
+//     abuse.
+//   - /{uid}/{docId}: Strictly requires authentication, restricts each user to
+//     their single /{uid}/{uid} save document, allows signed-in users to `get`
+//     the two allowlisted gym leader saves, validates payload schema/size on
+//     create and update, and denies `list` and `delete`.
+//
+// ===============================================================
+
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    function signedIn() {
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the caller is authenticated via Firebase Auth.
+    function isAuthenticated() {
       return request.auth != null;
     }
 
-    // Players whose save doubles as a gym (src/hooks/useGym.js).
-    function isGymLeader(uid) {
-      return uid in ['CapOlX5zrCUTWsQn5EUwxmca6ha2', 'Dp2FEH1qrlPFSyveiMtgdM9YXFM2'];
+    // Check if the authenticated caller matches the given user ID.
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
     }
 
-    // Shared save codes, keyed by three Pokemon names (src/hooks/useSave.js).
-    // Any signed-in player can load any code. The first player to save to a
-    // code owns it and is the only one who can overwrite it. Codes saved before
-    // owners existed stay readable but locked.
-    match /saves/{code} {
-      function validSave() {
-        let d = request.resource.data;
-        return d.keys().hasOnly(['data', 'owner'])
-          && d.data is string
-          && d.owner == request.auth.uid;
-      }
+    // Players whose personal save doubles as a gym party (src/hooks/useGym.js).
+    function isGymLeader(uid) {
+      return uid in [
+        'CapOlX5zrCUTWsQn5EUwxmca6ha2',
+        'Dp2FEH1qrlPFSyveiMtgdM9YXFM2'
+      ];
+    }
 
-      allow read: if signedIn();
-      allow create: if signedIn() && validSave();
-      allow update: if signedIn()
-        && resource.data.get('owner', null) == request.auth.uid
-        && validSave();
+    // Validate that a map contains only the allowed keys.
+    function hasOnlyAllowedFields(docData, fields) {
+      return docData.keys().hasOnly(fields);
+    }
+
+    // Validate that a map contains all required keys.
+    function hasRequiredFields(docData, fields) {
+      return docData.keys().hasAll(fields);
+    }
+
+    // Validate that specified immutable fields were not added, changed, or removed.
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate 3-Pokémon save code document IDs (e.g. "venusaur-charizard-blastoise").
+    function isValidSaveCode(code) {
+      return code is string
+        && code.size() <= 100
+        && code.matches('^[a-z]+-[a-z]+-[a-z]+$');
+    }
+
+    // Validate serialized SuperJSON save payload.
+    // Upper bound allows large Pokémon banks approaching Firestore's 1 MiB doc limit
+    // while preventing empty payloads and non-string type juggling.
+    function isValidSavePayload(value) {
+      return value is string
+        && value.size() > 0
+        && value.size() <= 1000000;
+    }
+
+    // ===============================================================
+    // Domain Validators (called in BOTH create and update rules)
+    // ===============================================================
+
+    // Validator for new and unowned /saves/{code} documents (no `owner` field).
+    function isValidUnownedSave(docData) {
+      return hasOnlyAllowedFields(docData, ['data'])
+        && hasRequiredFields(docData, ['data'])
+        && isValidSavePayload(docData.data);
+    }
+
+    // Validator for updates to legacy owned /saves/{code} documents.
+    // Preserves the existing `owner` field without allowing changes or extra fields.
+    function isValidLegacyOwnedSave(newData, existingData) {
+      return hasOnlyAllowedFields(newData, ['data', 'owner'])
+        && hasRequiredFields(newData, ['data', 'owner'])
+        && isValidSavePayload(newData.data)
+        && newData.owner is string
+        && newData.owner == existingData.owner;
+    }
+
+    // Validator for personal cloud saves at /{uid}/{uid}.
+    function isValidPersonalSave(docData) {
+      return hasOnlyAllowedFields(docData, ['data'])
+        && hasRequiredFields(docData, ['data'])
+        && isValidSavePayload(docData.data);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Shared 3-Pokémon save codes (src/hooks/useSave.js, src/components/SaveLoadModal.js).
+    // Intentionally accessible without authentication for single-document get/create/update
+    // by valid 3-Pokémon code. Collection listing and deletes are denied.
+    match /saves/{code} {
+      // Allow single-document fetch by known valid 3-Pokémon code (signed-out or signed-in).
+      allow get: if isValidSaveCode(code);
+
+      // Explicitly deny collection queries so save codes cannot be enumerated.
+      allow list: if false;
+
+      // Allow anyone to create a new save under a valid 3-Pokémon code with only { data }.
+      // Attaching an `owner` field is disallowed so codes cannot be squatted/hijacked.
+      allow create: if isValidSaveCode(code)
+        && isValidUnownedSave(request.resource.data);
+
+      // Updates split cleanly between unowned codes and legacy owner-locked codes:
+      // 1. Unowned codes (no `owner`) may be updated by anyone, and must remain unowned.
+      // 2. Legacy owned codes may only be updated by their original authenticated owner,
+      //    with `owner` kept immutable.
+      allow update: if isValidSaveCode(code) && (
+        (resource.data.get('owner', null) == null
+          && isValidUnownedSave(request.resource.data))
+        ||
+        (resource.data.get('owner', null) is string
+          && isOwner(resource.data.owner)
+          && isValidLegacyOwnedSave(request.resource.data, resource.data)
+          && areImmutableFieldsUnchanged(['owner']))
+      );
+
       allow delete: if false;
     }
 
-    // Each player's cloud save lives at /{uid}/{uid} (src/hooks/useAuth.js).
-    // Only the player can read or write their collection, except that gym
-    // leaders' save docs are readable by every signed-in player.
+    // Personal cloud saves at /{uid}/{uid} (src/hooks/useAuth.js) and allowlisted
+    // gym leader party reads (src/hooks/useGym.js).
+    // Guarded by `uid != 'saves'` to remain strictly disjoint from /saves/{code}.
     match /{uid}/{docId} {
-      allow read: if signedIn() && uid != 'saves' && (
-        request.auth.uid == uid
-        || (isGymLeader(uid) && docId == uid)
-      );
-      allow write: if signedIn() && uid != 'saves' && request.auth.uid == uid;
+      // Only signed-in users may fetch their own /{uid}/{uid} doc or a gym leader's doc.
+      allow get: if isAuthenticated()
+        && uid != 'saves'
+        && docId == uid
+        && (isOwner(uid) || isGymLeader(uid));
+
+      // Explicitly deny collection listing.
+      allow list: if false;
+
+      // Only the authenticated owner may create or update their single /{uid}/{uid} doc.
+      allow create: if uid != 'saves'
+        && docId == uid
+        && isOwner(uid)
+        && isValidPersonalSave(request.resource.data);
+
+      allow update: if uid != 'saves'
+        && docId == uid
+        && isOwner(uid)
+        && isValidPersonalSave(request.resource.data);
+
+      allow delete: if false;
+    }
+
+    // Default deny: block all other paths and subcollections.
+    match /{document=**} {
+      allow read, write: if false;
     }
   }
 }
