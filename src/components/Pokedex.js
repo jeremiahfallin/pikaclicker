@@ -15,6 +15,7 @@ import {
   PopoverBody,
   PopoverArrow,
   PopoverCloseButton,
+  Portal,
 } from "@chakra-ui/react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import useGameStore from "@/hooks/useGameStore";
@@ -31,6 +32,8 @@ const Entry = memo(function Entry({ poke, isCaught }) {
   const displayName = formatName(poke.name);
   return (
     <Flex
+      as="span"
+      display="flex"
       direction="column"
       align="center"
       bg="sky.50"
@@ -39,11 +42,19 @@ const Entry = memo(function Entry({ poke, isCaught }) {
       h="100%"
       cursor={isCaught ? "help" : "default"}
     >
-      <Text fontSize="xs" fontWeight={600} noOfLines={1} textAlign="center">
+      <Text
+        as="span"
+        display="block"
+        w="100%"
+        fontSize="xs"
+        fontWeight={600}
+        noOfLines={1}
+        textAlign="center"
+      >
         {displayName}
       </Text>
       <Image
-        alt={displayName}
+        alt=""
         src={poke.sprites.front_default}
         boxSize="72px"
         objectFit="contain"
@@ -91,20 +102,41 @@ const PokedexEntry = memo(function PokedexEntry({ poke, isCaught }) {
   return (
     <Popover trigger="hover" isLazy>
       <PopoverTrigger>
-        <div>
+        <Box
+          as="button"
+          type="button"
+          display="block"
+          w="100%"
+          h="100%"
+          minW={0}
+          p={0}
+          border="none"
+          bg="transparent"
+          borderRadius="md"
+          textAlign="left"
+          _focusVisible={{
+            outline: "2px solid",
+            outlineColor: "sky.600",
+            outlineOffset: "1px",
+          }}
+        >
           <Entry poke={poke} isCaught />
-        </div>
+        </Box>
       </PopoverTrigger>
-      <PopoverContent>
-        <PopoverArrow />
-        <PopoverCloseButton />
-        <PopoverHeader fontFamily="heading">
-          {formatName(poke.name)}
-        </PopoverHeader>
-        <PopoverBody>
-          <Text fontSize="sm">{evolutionText(poke)}</Text>
-        </PopoverBody>
-      </PopoverContent>
+      {/* Render in a Portal so the popover escapes each virtual row's
+          transform stacking context and the scroll container's clipping. */}
+      <Portal>
+        <PopoverContent>
+          <PopoverArrow />
+          <PopoverCloseButton />
+          <PopoverHeader fontFamily="heading">
+            {formatName(poke.name)}
+          </PopoverHeader>
+          <PopoverBody>
+            <Text fontSize="sm">{evolutionText(poke)}</Text>
+          </PopoverBody>
+        </PopoverContent>
+      </Portal>
     </Popover>
   );
 });
